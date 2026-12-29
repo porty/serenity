@@ -37,8 +37,11 @@ public:
     ErrorOr<void> set_volatile(bool is_volatile, bool& was_purged);
 
     size_t purge();
+    size_t purge_if_unlocked();
 
 private:
+    size_t purge_locked();
+
     class SharedCommittedCowPages;
 
     static ErrorOr<NonnullLockRefPtr<AnonymousVMObject>> try_create_with_shared_cow(AnonymousVMObject const&, NonnullLockRefPtr<SharedCommittedCowPages>, FixedArray<RefPtr<PhysicalRAMPage>>&&);

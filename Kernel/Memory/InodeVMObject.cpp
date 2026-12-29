@@ -5,6 +5,7 @@
  */
 
 #include <AK/Array.h>
+#include <AK/ScopeGuard.h>
 #include <Kernel/FileSystem/Inode.h>
 #include <Kernel/Memory/InodeVMObject.h>
 
@@ -63,12 +64,22 @@ void InodeVMObject::set_page_dirty(size_t page_index, bool is_dirty)
 
 int InodeVMObject::release_all_clean_pages()
 {
-    return try_release_clean_pages(page_count());
+    SpinlockLocker locker(m_lock);
+    return release_clean_pages_locked(page_count());
 }
 
-int InodeVMObject::try_release_clean_pages(int page_amount)
+int InodeVMObject::release_clean_pages_if_unlocked(int page_amount)
 {
-    SpinlockLocker locker(m_lock);
+    auto previous_interrupts_state = m_lock.try_lock();
+    if (!previous_interrupts_state.has_value())
+        return 0;
+    ScopeGuard unlock_guard = [&] { m_lock.unlock(*previous_interrupts_state); };
+    return release_clean_pages_locked(page_amount);
+}
+
+int InodeVMObject::release_clean_pages_locked(int page_amount)
+{
+    VERIFY(m_lock.is_locked());
     if (m_writeback_in_progress)
         return 0;
 

@@ -5,6 +5,7 @@
  */
 
 #include <AK/Array.h>
+#include <AK/ScopeGuard.h>
 #include <Kernel/Arch/SafeMem.h>
 #include <Kernel/Arch/SmapDisabler.h>
 #include <Kernel/Debug.h>
@@ -185,6 +186,21 @@ AnonymousVMObject::~AnonymousVMObject()
 size_t AnonymousVMObject::purge()
 {
     SpinlockLocker lock(m_lock);
+    return purge_locked();
+}
+
+size_t AnonymousVMObject::purge_if_unlocked()
+{
+    auto previous_interrupts_state = m_lock.try_lock();
+    if (!previous_interrupts_state.has_value())
+        return 0;
+    ScopeGuard unlock_guard = [&] { m_lock.unlock(*previous_interrupts_state); };
+    return purge_locked();
+}
+
+size_t AnonymousVMObject::purge_locked()
+{
+    VERIFY(m_lock.is_locked());
 
     if (!is_purgeable() || !is_volatile())
         return 0;
