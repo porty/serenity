@@ -121,7 +121,14 @@ public:
 
     [[nodiscard]] ALWAYS_INLINE bool is_locked_by_current_processor() const
     {
-        return m_lock.load(AK::memory_order_relaxed) == FlatPtr(&Processor::current());
+        // We must not move to another processor between reading the lock and getting the current processor.
+        // Otherwise we could mistake a lock that is held by another thread for ours.
+        InterruptsState previous_interrupts_state = Processor::interrupts_state();
+        Processor::disable_interrupts();
+        FlatPtr owner = m_lock.load(AK::memory_order_relaxed);
+        bool is_ours = owner == FlatPtr(&Processor::current());
+        Processor::restore_interrupts_state(previous_interrupts_state);
+        return is_ours;
     }
 
     ALWAYS_INLINE void initialize()
