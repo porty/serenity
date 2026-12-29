@@ -271,7 +271,7 @@ ErrorOr<Vector<Region*, 4>> AddressSpace::find_regions_intersecting(VirtualRange
         if (iter_range.base() < range.end()) {
             TRY(regions.try_append(&*iter));
 
-            total_size_collected += (*iter).size() - iter_range.intersect(range).size();
+            total_size_collected += iter_range.intersect(range).size();
             if (total_size_collected == range.size())
                 break;
         } else {
