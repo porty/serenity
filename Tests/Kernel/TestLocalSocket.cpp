@@ -7,6 +7,7 @@
 #include <LibTest/TestCase.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -72,4 +73,32 @@ TEST_CASE(shutdown_preserves_reverse_direction)
     EXPECT_EQ(read(fds[0], &byte, 1), 0);
     close(fds[0]);
     close(fds[1]);
+}
+
+TEST_CASE(bound_client_and_server_names)
+{
+    sockaddr_un server_path { .sun_family = AF_UNIX, .sun_path = "/tmp/TestLocalSocketServer" };
+    sockaddr_un client_path { .sun_family = AF_UNIX, .sun_path = "/tmp/TestLocalSocketClient" };
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    int client = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    VERIFY(bind(listener, reinterpret_cast<sockaddr*>(&server_path), sizeof(server_path)) == 0);
+    VERIFY(listen(listener, 1) == 0);
+    VERIFY(bind(client, reinterpret_cast<sockaddr*>(&client_path), sizeof(client_path)) == 0);
+    VERIFY(connect(client, reinterpret_cast<sockaddr*>(&server_path), sizeof(server_path)) == 0);
+    sockaddr_un address {};
+    socklen_t size = sizeof(address);
+    int server = accept(listener, reinterpret_cast<sockaddr*>(&address), &size);
+    VERIFY(server >= 0);
+    EXPECT_EQ(strcmp(address.sun_path, client_path.sun_path), 0);
+    size = sizeof(address);
+    VERIFY(getsockname(client, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    EXPECT_EQ(strcmp(address.sun_path, client_path.sun_path), 0);
+    size = sizeof(address);
+    VERIFY(getpeername(client, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    EXPECT_EQ(strcmp(address.sun_path, server_path.sun_path), 0);
+    close(server);
+    close(client);
+    close(listener);
+    unlink(client_path.sun_path);
+    unlink(server_path.sun_path);
 }

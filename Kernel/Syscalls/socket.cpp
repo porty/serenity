@@ -354,7 +354,8 @@ ErrorOr<void> Process::get_sock_or_peer_name(Params const& params)
 
     sockaddr_un address_buffer {};
     addrlen_value = min(sizeof(sockaddr_un), static_cast<size_t>(addrlen_value));
-    if constexpr (sock_or_peer_name == SockOrPeerName::SockName)
+    bool from_client = socket.is_local() && socket.role(*description) == Socket::Role::Connected;
+    if ((sock_or_peer_name == SockOrPeerName::SockName) != from_client)
         socket.get_local_address((sockaddr*)&address_buffer, &addrlen_value);
     else
         socket.get_peer_address((sockaddr*)&address_buffer, &addrlen_value);

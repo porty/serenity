@@ -99,27 +99,29 @@ LocalSocket::~LocalSocket()
     });
 }
 
+static void copy_local_address(sockaddr* address, socklen_t* address_size, KString const* path)
+{
+    auto& result = *reinterpret_cast<sockaddr_un*>(address);
+    result = { .sun_family = AF_UNIX, .sun_path = {} };
+    size_t size = sizeof(result.sun_family);
+    if (path && !path->is_empty()) {
+        auto count = min(path->length(), sizeof(result.sun_path) - 1);
+        memcpy(result.sun_path, path->characters(), count);
+        size += count + 1;
+    }
+    *address_size = min(size, static_cast<size_t>(*address_size));
+}
+
+// Addresses are in accept-side order. getsockname and getpeername swap
+// them for the connecting endpoint, which shares this LocalSocket.
 void LocalSocket::get_local_address(sockaddr* address, socklen_t* address_size)
 {
-    auto& address_un = *reinterpret_cast<sockaddr_un*>(address);
-    address_un = {
-        .sun_family = AF_UNIX,
-        .sun_path = {},
-    };
-
-    if (!m_path || m_path->is_empty()) {
-        *address_size = sizeof(address_un.sun_family);
-        return;
-    }
-
-    size_t bytes_to_copy = min(m_path->length() + 1, min(static_cast<size_t>(*address_size), sizeof(address_un.sun_path)));
-    memcpy(address_un.sun_path, m_path->characters(), bytes_to_copy);
-    *address_size = sizeof(address_un.sun_family) + bytes_to_copy;
+    copy_local_address(address, address_size, m_path.ptr());
 }
 
 void LocalSocket::get_peer_address(sockaddr* address, socklen_t* address_size)
 {
-    get_local_address(address, address_size);
+    copy_local_address(address, address_size, m_client_path.ptr());
 }
 
 ErrorOr<void> LocalSocket::bind(Credentials const& credentials, Userspace<sockaddr const*> user_address, socklen_t address_size)
@@ -162,7 +164,7 @@ ErrorOr<void> LocalSocket::bind(Credentials const& credentials, Userspace<sockad
 
 ErrorOr<void> LocalSocket::connect(Credentials const& credentials, OpenFileDescription& description, Userspace<sockaddr const*> user_address, socklen_t address_size)
 {
-    if (m_bound.was_set())
+    if (m_connect_side_role == Role::Listener)
         return set_so_error(EISCONN);
 
     if (address_size > sizeof(sockaddr_un))
@@ -182,14 +184,13 @@ ErrorOr<void> LocalSocket::connect(Credentials const& credentials, OpenFileDescr
 
     auto file = SOCKET_TRY(VirtualFileSystem::open(Process::current().vfs_root_context(), credentials, path->view(), O_RDWR, 0, Process::current().current_directory()));
     auto inode = file->inode();
-    m_inode = inode;
-
     VERIFY(inode);
 
     auto peer = inode->bound_socket();
-    if (!peer)
+    if (!peer || peer->m_connect_side_role != Role::Listener)
         return set_so_error(ECONNREFUSED);
 
+    m_client_path = move(m_path);
     m_path = move(path);
 
     VERIFY(m_connect_side_fd == &description);
@@ -202,6 +203,7 @@ ErrorOr<void> LocalSocket::connect(Credentials const& credentials, OpenFileDescr
 
     auto result = peer->queue_connection_from(*this);
     if (result.is_error()) {
+        m_path = move(m_client_path);
         set_connect_side_role(Role::None);
         if (nonblocking)
             set_setup_state(SetupState::Unstarted);
@@ -263,14 +265,11 @@ void LocalSocket::detach(OpenFileDescription& description)
 {
     if (m_connect_side_fd == &description) {
         m_connect_side_fd = nullptr;
+        if (m_bound.was_set() && m_inode)
+            m_inode->unbind_socket();
     } else {
         VERIFY(m_accept_side_fd_open);
         m_accept_side_fd_open = false;
-
-        if (m_bound.was_set()) {
-            if (m_inode)
-                m_inode->unbind_socket();
-        }
     }
 
     evaluate_block_conditions();

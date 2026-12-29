@@ -111,6 +111,7 @@ private:
     Endpoint const& peer_endpoint(OpenFileDescription const& description) const { return role(description) == Role::Connected ? m_server : m_client; }
 
     OwnPtr<KString> m_path;
+    OwnPtr<KString> m_client_path;
 
     NonnullOwnPtr<DoubleBuffer> m_for_client;
     NonnullOwnPtr<DoubleBuffer> m_for_server;
