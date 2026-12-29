@@ -64,6 +64,7 @@ set(LIBTEST_BASED_SOURCES
     TestSigHandler.cpp
     TestSignalDispatch.cpp
     TestSignalMask.cpp
+    TestThreadExit.cpp
     TestStressSignals.cpp
     TestSymlink.cpp
     TestTCPSocket.cpp
