@@ -94,7 +94,10 @@ public:
 
     Optional<size_t> dequeue_packet(u8* buffer, size_t buffer_size, UnixDateTime& packet_timestamp);
 
-    bool has_queued_packets() const { return !m_packet_queue.is_empty(); }
+    bool has_queued_packets() const
+    {
+        return m_packet_queue.with([](auto const& queue) { return !queue.packets.is_empty(); });
+    }
 
     u32 mtu() const { return m_mtu; }
     void set_mtu(u32 mtu) { m_mtu = mtu; }
@@ -136,8 +139,12 @@ private:
 
     using PacketList = IntrusiveList<&PacketWithTimestamp::packet_node>;
 
-    PacketList m_packet_queue;
-    size_t m_packet_queue_size { 0 };
+    // Packets are added by interrupt handlers and by threads that send to the loopback adapter, and removed by the network task.
+    struct PacketQueue {
+        PacketList packets;
+        size_t size { 0 };
+    };
+    SpinlockProtected<PacketQueue, LockRank::None> m_packet_queue {};
     SpinlockProtected<PacketList, LockRank::None> m_unused_packets {};
     FixedStringBuffer<IFNAMSIZ> m_name;
     u32 m_packets_in { 0 };

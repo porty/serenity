@@ -109,7 +109,7 @@ void NetworkAdapter::did_receive(ReadonlyBytes payload)
     m_packets_in++;
     m_bytes_in += payload.size();
 
-    if (m_packet_queue_size == max_packet_buffers) {
+    if (m_packet_queue.with([](auto const& queue) { return queue.size >= max_packet_buffers; })) {
         m_packets_dropped++;
         return;
     }
@@ -122,8 +122,10 @@ void NetworkAdapter::did_receive(ReadonlyBytes payload)
 
     memcpy(packet->buffer->data(), payload.data(), payload.size());
 
-    m_packet_queue.append(*packet);
-    m_packet_queue_size++;
+    m_packet_queue.with([&packet](auto& queue) {
+        queue.packets.append(*packet);
+        queue.size++;
+    });
 
     if (on_receive)
         on_receive();
@@ -131,11 +133,14 @@ void NetworkAdapter::did_receive(ReadonlyBytes payload)
 
 Optional<size_t> NetworkAdapter::dequeue_packet(u8* buffer, size_t buffer_size, UnixDateTime& packet_timestamp)
 {
-    InterruptDisabler disabler;
-    if (m_packet_queue.is_empty())
+    auto packet_with_timestamp = m_packet_queue.with([](auto& queue) -> RefPtr<PacketWithTimestamp> {
+        if (queue.packets.is_empty())
+            return nullptr;
+        queue.size--;
+        return queue.packets.take_first();
+    });
+    if (!packet_with_timestamp)
         return {};
-    auto packet_with_timestamp = m_packet_queue.take_first();
-    m_packet_queue_size--;
     packet_timestamp = packet_with_timestamp->timestamp;
     auto& packet_buffer = packet_with_timestamp->buffer;
     size_t packet_size = packet_buffer->size();
