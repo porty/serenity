@@ -96,6 +96,8 @@ ErrorOr<FlatPtr> Process::sys$create_thread(void* (*entry)(void*), Userspace<Sys
 
     SpinlockLocker lock(g_scheduler_lock);
     thread->set_priority(requested_thread_priority);
+    // "The signal state of the new thread shall be initialized as follows: The signal mask shall be inherited from the creating thread."
+    thread->set_signal_mask_while_locked(Thread::current()->signal_mask());
     thread->set_state(Thread::State::Runnable);
     return thread->tid().value();
 }
