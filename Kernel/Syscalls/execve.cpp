@@ -622,6 +622,11 @@ ErrorOr<void> Process::do_exec(NonnullRefPtr<OpenFileDescription> main_program_d
         ptrace_locker.unlock();
     }
 
+    // Destroying the old mappings can block on writeback of shared files.
+    // Do this before installing the user registers, since a context switch
+    // would overwrite the new entry point and stack pointer.
+    old_space = nullptr;
+
     // We enter a critical section here because we don't want to get interrupted between do_exec()
     // and Processor::assume_context() or the next context switch.
     // If we used an InterruptDisabler that calls enable_interrupts() on exit, we might timer tick'd too soon in exec().
