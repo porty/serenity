@@ -174,7 +174,7 @@ ErrorOr<void> LocalSocket::connect(Credentials const& credentials, OpenFileDescr
     if (address.sun_family != AF_LOCAL)
         return set_so_error(EINVAL);
 
-    if (is_connected())
+    if (is_connected() || m_connect_side_role == Role::Connected || m_connect_side_role == Role::Connecting)
         return set_so_error(EISCONN);
 
     auto path = SOCKET_TRY(KString::try_create(StringView { address.sun_path, strnlen(address.sun_path, sizeof(address.sun_path)) }));
@@ -193,15 +193,22 @@ ErrorOr<void> LocalSocket::connect(Credentials const& credentials, OpenFileDescr
     m_path = move(path);
 
     VERIFY(m_connect_side_fd == &description);
+    // A nonblocking client may start using its buffers as soon as the
+    // listener queues it. The peer description is attached later by accept.
+    bool nonblocking = !description.is_blocking();
+    if (nonblocking)
+        set_setup_state(SetupState::InProgress);
     set_connect_side_role(Role::Connecting);
 
     auto result = peer->queue_connection_from(*this);
     if (result.is_error()) {
         set_connect_side_role(Role::None);
+        if (nonblocking)
+            set_setup_state(SetupState::Unstarted);
         return result;
     }
 
-    if (is_connected()) {
+    if (nonblocking || is_connected()) {
         set_connect_side_role(Role::Connected);
         return {};
     }
@@ -287,7 +294,7 @@ bool LocalSocket::has_attached_peer(OpenFileDescription const& description) cons
     if (role == Role::Accepted)
         return m_connect_side_fd != nullptr;
     if (role == Role::Connected)
-        return m_accept_side_fd_open;
+        return m_accept_side_fd_open || setup_state() == SetupState::InProgress;
     return false;
 }
 

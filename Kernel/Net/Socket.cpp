@@ -37,7 +37,17 @@ Socket::Socket(int domain, int type, int protocol)
     set_origin(Process::current());
 }
 
-Socket::~Socket() = default;
+Socket::~Socket()
+{
+    // A local listener may close before accepting a queued nonblocking
+    // client. Let that client observe the missing peer and wake its readers.
+    if (m_domain == AF_LOCAL) {
+        for (auto& client : m_pending) {
+            if (client->setup_state() == SetupState::InProgress)
+                client->set_setup_state(SetupState::Completed);
+        }
+    }
+}
 
 void Socket::set_setup_state(SetupState new_setup_state)
 {

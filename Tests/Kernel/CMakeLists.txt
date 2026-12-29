@@ -66,6 +66,7 @@ set(LIBTEST_BASED_SOURCES
     TestSignalMask.cpp
     TestStressSignals.cpp
     TestSymlink.cpp
+    TestLocalSocket.cpp
     TestTCPSocket.cpp
     TestTimeSource.cpp
     TestUDPSocket.cpp
