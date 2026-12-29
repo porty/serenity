@@ -1134,6 +1134,9 @@ private:
         {
             SpinlockLocker lock(m_lock);
             do_unblock_joiner();
+            // A thread that was killed never called Thread::exit(), so there's no exit value to hand out. Its joiner can still be in
+            // here if it was killed as well but didn't get to run yet.
+            m_thread_did_exit = true;
         }
         void* exit_value() const
         {
