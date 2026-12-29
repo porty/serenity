@@ -926,4 +926,9 @@ void IPv4Socket::drop_receive_buffer()
     m_receive_buffer = nullptr;
 }
 
+void IPv4Socket::drop_scratch_buffer()
+{
+    m_scratch_buffer = nullptr;
+}
+
 }

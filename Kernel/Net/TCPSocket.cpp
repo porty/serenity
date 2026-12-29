@@ -80,6 +80,10 @@ void TCPSocket::set_state(State new_state)
         if (is_shut_down_for_reading())
             drop_receive_buffer();
 
+        // The scratch buffer is only used for incoming data, and the peer can't send any more of that. There can be thousands of
+        // sockets in this state, which would use up the kernel's address space.
+        drop_scratch_buffer();
+
         auto deadline = TimeManagement::the().current_time(CLOCK_MONOTONIC_COARSE) + maximum_segment_lifetime;
         auto timer_was_added = TimerQueue::the().add_timer_without_id(*m_timer, CLOCK_MONOTONIC_COARSE, deadline, [&]() {
             dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket({}) TimeWait timer elpased", this);
