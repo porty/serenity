@@ -878,9 +878,17 @@ public:
     void send_urgent_signal_to_self(u8 signal, Optional<SignalFaultInfo> info = {});
     void send_signal(u8 signal, Process* sender);
 
+    enum class SignalTarget {
+        Thread,
+        Process,
+    };
+    void send_signal(u8 signal, ProcessID sender, SignalTarget);
+
     u32 update_signal_mask(u32 signal_mask);
     u32 signal_mask_block(sigset_t signal_set, bool block);
     void set_signal_mask_while_locked(u32 signal_mask);
+    [[nodiscard]] bool can_receive_process_signal(u8 signal) const;
+    void hand_over_process_signals_we_can_not_receive();
     u32 signal_mask() const;
     void reset_signals_for_exec();
 
@@ -1191,6 +1199,7 @@ private:
     u32 m_ticks_in_user { 0 };
     u32 m_ticks_in_kernel { 0 };
     u32 m_pending_signals { 0 };
+    u32 m_pending_process_signals { 0 }; // The subset of m_pending_signals that was sent to the whole process.
     u8 m_currently_handled_signal { 0 };
     u32 m_signal_mask { 0 };
     Optional<Memory::VirtualRange> m_alternative_signal_stack;

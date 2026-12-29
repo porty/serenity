@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/GenericShorthands.h>
 #include <AK/Singleton.h>
 #include <AK/StdLibExtras.h>
 #include <AK/Time.h>
@@ -1083,23 +1084,86 @@ void Process::terminate_due_to_signal(u8 signal)
 
 ErrorOr<void> Process::send_signal(u8 signal, Process* sender)
 {
+    return send_signal(signal, sender ? sender->pid() : pid());
+}
+
+ErrorOr<void> Process::send_signal(u8 signal, ProcessID sender)
+{
     VERIFY(is_user_process());
-    // Try to send it to the "obvious" main thread:
+    VERIFY(signal > 0 && signal < NSIG);
+
+    SpinlockLocker scheduler_lock(g_scheduler_lock);
+
+    // https://pubs.opengroup.org/onlinepubs/9799919799/functions/V2_chap02.html#tag_16_04_01
+    // "Signals generated for the process shall be delivered to exactly one of those threads within the process which is in a call to a sigwait()
+    //  function selecting that signal or has not blocked delivery of the signal."
+    // Prefer the "obvious" main thread.
     auto receiver_thread = Thread::from_tid_in_same_process_list(pid().value());
-    // If the main thread has died, there may still be other threads:
-    if (!receiver_thread) {
-        // The first one should be good enough.
-        // Neither kill(2) nor kill(3) specify any selection procedure.
-        for_each_thread([&receiver_thread](Thread& thread) -> IterationDecision {
-            receiver_thread = &thread;
+    if (!receiver_thread || !receiver_thread->can_receive_process_signal(signal)) {
+        receiver_thread = nullptr;
+        bool has_threads = false;
+        for_each_thread([&](Thread& thread) -> IterationDecision {
+            has_threads = true;
+            if (!thread.can_receive_process_signal(signal))
+                return IterationDecision::Continue;
+            receiver_thread = thread;
             return IterationDecision::Break;
         });
+        if (!has_threads)
+            return ESRCH;
     }
-    if (receiver_thread) {
-        receiver_thread->send_signal(signal, sender);
-        return {};
+
+    if (receiver_thread)
+        receiver_thread->send_signal(signal, sender, Thread::SignalTarget::Process);
+    else
+        add_unclaimed_signal(signal, sender);
+
+    // "If a process is stopped, and any of its threads is sent a SIGCONT signal, the process shall be continued, even if the signal is blocked or ignored."
+    if (signal == SIGCONT && is_stopped()) {
+        RefPtr<Thread> stopped_thread;
+        for_each_thread([&](Thread& thread) -> IterationDecision {
+            if (!thread.is_stopped())
+                return IterationDecision::Continue;
+            stopped_thread = thread;
+            return IterationDecision::Break;
+        });
+        // This also resumes all other threads.
+        if (stopped_thread)
+            stopped_thread->resume_from_stopped();
     }
-    return ESRCH;
+    return {};
+}
+
+void Process::add_unclaimed_signal(u8 signal, ProcessID sender)
+{
+    VERIFY(g_scheduler_lock.is_locked_by_current_processor());
+
+    auto const& handler = m_signal_action_data[signal].handler_or_sigaction;
+    if (reinterpret_cast<sighandler_t>(handler.get()) == SIG_IGN)
+        return;
+
+    if (first_is_one_of(signal, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU))
+        discard_pending_signals(1u << (SIGCONT - 1));
+    if (signal == SIGCONT)
+        discard_pending_signals((1u << (SIGSTOP - 1)) | (1u << (SIGTSTP - 1)) | (1u << (SIGTTIN - 1)) | (1u << (SIGTTOU - 1)));
+
+    m_unclaimed_signals |= 1u << (signal - 1);
+    m_unclaimed_signal_senders[signal] = sender;
+
+    // A thread may be waiting for this signal in sigwait().
+    for_each_thread([](Thread& thread) {
+        thread.m_signal_blocker_set.unblock_all_blockers_whose_conditions_are_met();
+    });
+}
+
+void Process::discard_pending_signals(u32 signals)
+{
+    VERIFY(g_scheduler_lock.is_locked_by_current_processor());
+    m_unclaimed_signals &= ~signals;
+    for_each_thread([&](Thread& thread) {
+        thread.m_pending_signals &= ~signals;
+        thread.m_have_any_unmasked_pending_signals.store((thread.pending_signals_for_state() & ~thread.m_signal_mask) != 0, AK::memory_order_release);
+    });
 }
 
 ErrorOr<NonnullRefPtr<Thread>> Process::create_kernel_thread(void (*entry)(void*), void* entry_data, u32 priority, StringView name, u32 affinity, bool joinable)

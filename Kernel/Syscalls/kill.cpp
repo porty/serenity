@@ -93,9 +93,14 @@ ErrorOr<void> Process::do_killself(int signal)
     if (signal == 0)
         return {};
 
+    // "[...] if the signal is not blocked for the calling thread [...] either sig or at least one pending unblocked signal shall be delivered
+    //  to the sending thread before kill() returns."
     auto* current_thread = Thread::current();
-    if (!current_thread->should_ignore_signal(signal))
-        current_thread->send_signal(signal, this);
+    if (current_thread->should_ignore_signal(signal))
+        return {};
+    if ((current_thread->signal_mask() & (1u << (signal - 1))) != 0)
+        return send_signal(signal, this);
+    current_thread->send_signal(signal, this);
 
     return {};
 }

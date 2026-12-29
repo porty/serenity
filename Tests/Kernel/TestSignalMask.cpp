@@ -38,6 +38,23 @@ TEST_CASE(sigkill_can_not_be_blocked)
     EXPECT_EQ(WTERMSIG(status), SIGKILL);
 }
 
+TEST_CASE(sigstop_can_not_be_blocked_and_blocked_sigcont_resumes)
+{
+    pid_t pid = fork_child_blocking_all_signals();
+
+    int status = 0;
+    EXPECT_EQ(kill(pid, SIGSTOP), 0);
+    EXPECT_EQ(waitpid(pid, &status, WUNTRACED), pid);
+    EXPECT(WIFSTOPPED(status));
+
+    // The child exits normally if it gets resumed, and we would hang here otherwise.
+    alarm(10);
+    EXPECT_EQ(kill(pid, SIGCONT), 0);
+    EXPECT_EQ(waitpid(pid, &status, 0), pid);
+    EXPECT(WIFEXITED(status));
+    alarm(0);
+}
+
 TEST_CASE(unblockable_signals_are_not_reported_as_blocked)
 {
     sigset_t all;
@@ -71,4 +88,129 @@ TEST_CASE(new_thread_inherits_signal_mask)
     EXPECT(sigismember(&thread_set, SIGUSR1));
     EXPECT(!sigismember(&thread_set, SIGUSR2));
     EXPECT_EQ(pthread_sigmask(SIG_SETMASK, &old_set, nullptr), 0);
+}
+
+static pthread_t volatile s_handler_thread;
+static bool volatile s_signal_handled;
+
+static void prepare_process_signal_test()
+{
+    s_signal_handled = false;
+    signal(SIGUSR1, [](int) {
+        s_handler_thread = pthread_self();
+        s_signal_handled = true;
+    });
+}
+
+static void change_sigusr1_mask(int how)
+{
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    EXPECT_EQ(pthread_sigmask(how, &set, nullptr), 0);
+}
+
+static void send_sigusr1_from_other_process()
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        kill(getppid(), SIGUSR1);
+        _exit(0);
+    }
+    EXPECT_EQ(waitpid(pid, nullptr, 0), pid);
+}
+
+static bool wait_until(bool volatile& flag)
+{
+    for (size_t i = 0; i < 2000 && !flag; ++i)
+        usleep(1000);
+    return flag;
+}
+
+TEST_CASE(process_signal_goes_to_a_thread_that_has_not_blocked_it)
+{
+    prepare_process_signal_test();
+    change_sigusr1_mask(SIG_BLOCK);
+
+    static bool volatile s_thread_ready;
+    s_thread_ready = false;
+    pthread_t thread;
+    auto wait_for_signal = [](void*) -> void* {
+        change_sigusr1_mask(SIG_UNBLOCK);
+        s_thread_ready = true;
+        wait_until(s_signal_handled);
+        return nullptr;
+    };
+    EXPECT_EQ(pthread_create(&thread, nullptr, wait_for_signal, nullptr), 0);
+    EXPECT(wait_until(s_thread_ready));
+
+    send_sigusr1_from_other_process();
+    EXPECT_EQ(pthread_join(thread, nullptr), 0);
+    EXPECT(s_signal_handled);
+    EXPECT(pthread_equal(s_handler_thread, thread));
+
+    change_sigusr1_mask(SIG_UNBLOCK);
+}
+
+TEST_CASE(first_thread_to_unblock_a_process_signal_receives_it)
+{
+    prepare_process_signal_test();
+    change_sigusr1_mask(SIG_BLOCK);
+    send_sigusr1_from_other_process();
+    EXPECT(!s_signal_handled);
+
+    sigset_t pending;
+    EXPECT_EQ(sigpending(&pending), 0);
+    EXPECT(sigismember(&pending, SIGUSR1));
+
+    pthread_t thread;
+    auto unblock = [](void*) -> void* {
+        change_sigusr1_mask(SIG_UNBLOCK);
+        wait_until(s_signal_handled);
+        return nullptr;
+    };
+    EXPECT_EQ(pthread_create(&thread, nullptr, unblock, nullptr), 0);
+    EXPECT_EQ(pthread_join(thread, nullptr), 0);
+    EXPECT(s_signal_handled);
+    EXPECT(pthread_equal(s_handler_thread, thread));
+
+    // It must have been delivered only once.
+    s_signal_handled = false;
+    change_sigusr1_mask(SIG_UNBLOCK);
+    usleep(10'000);
+    EXPECT(!s_signal_handled);
+}
+
+TEST_CASE(process_signals_are_not_lost_when_threads_block_them_or_exit)
+{
+    // Threads constantly block the signal and exit while it is being sent, but there's always one that can receive it eventually.
+    prepare_process_signal_test();
+    pid_t parent = getpid();
+    change_sigusr1_mask(SIG_BLOCK);
+
+    for (size_t i = 0; i < 300; ++i) {
+        s_signal_handled = false;
+        pthread_t threads[2];
+        auto toggle_and_exit = [](void*) -> void* {
+            for (size_t j = 0; j < 20; ++j) {
+                change_sigusr1_mask(SIG_UNBLOCK);
+                change_sigusr1_mask(SIG_BLOCK);
+            }
+            change_sigusr1_mask(SIG_UNBLOCK);
+            return nullptr;
+        };
+        for (auto& thread : threads)
+            EXPECT_EQ(pthread_create(&thread, nullptr, toggle_and_exit, nullptr), 0);
+        EXPECT_EQ(kill(parent, SIGUSR1), 0);
+        for (auto& thread : threads)
+            EXPECT_EQ(pthread_join(thread, nullptr), 0);
+
+        change_sigusr1_mask(SIG_UNBLOCK);
+        if (!wait_until(s_signal_handled)) {
+            FAIL("Lost a signal");
+            break;
+        }
+        change_sigusr1_mask(SIG_BLOCK);
+    }
+    change_sigusr1_mask(SIG_UNBLOCK);
 }

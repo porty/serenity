@@ -548,6 +548,9 @@ public:
 
     void terminate_due_to_signal(u8 signal);
     ErrorOr<void> send_signal(u8 signal, Process* sender);
+    ErrorOr<void> send_signal(u8 signal, ProcessID sender);
+    void add_unclaimed_signal(u8 signal, ProcessID sender);
+    void discard_pending_signals(u32 signals);
 
     u8 termination_signal() const
     {
@@ -1124,6 +1127,11 @@ private:
         u32 mask { 0 };
     };
     Array<SignalActionData, NSIG> m_signal_action_data;
+
+    // Signals sent to the process while all of its threads blocked them. The first thread to unblock such a signal takes it.
+    // Both are protected by g_scheduler_lock.
+    u32 m_unclaimed_signals { 0 };
+    Array<ProcessID, NSIG> m_unclaimed_signal_senders;
 
     static_assert(sizeof(ProtectedValues) < (PAGE_SIZE));
     alignas(4096) ProtectedValues m_protected_values_do_not_access_directly;

@@ -365,6 +365,7 @@ void Thread::set_should_die()
     // the userspace.
     SpinlockLocker lock(g_scheduler_lock);
     m_should_die = true;
+    hand_over_process_signals_we_can_not_receive();
 
     // NOTE: Even the current thread can technically be in "Stopped"
     // state! This is the case when another thread sent a SIGSTOP to
@@ -648,7 +649,7 @@ void Thread::check_dispatch_pending_signal()
 u32 Thread::pending_signals() const
 {
     SpinlockLocker lock(g_scheduler_lock);
-    return pending_signals_for_state();
+    return pending_signals_for_state() | m_process->m_unclaimed_signals;
 }
 
 u32 Thread::pending_signals_for_state() const
@@ -658,7 +659,12 @@ u32 Thread::pending_signals_for_state() const
     return m_state != State::Stopped ? m_pending_signals : m_pending_signals & stopped_signal_mask;
 }
 
-void Thread::send_signal(u8 signal, [[maybe_unused]] Process* sender)
+void Thread::send_signal(u8 signal, Process* sender)
+{
+    send_signal(signal, sender ? sender->pid() : pid(), SignalTarget::Thread);
+}
+
+void Thread::send_signal(u8 signal, ProcessID sender, SignalTarget target)
 {
     VERIFY(signal < NSIG);
     VERIFY(process().is_user_process());
@@ -673,29 +679,25 @@ void Thread::send_signal(u8 signal, [[maybe_unused]] Process* sender)
     // https://pubs.opengroup.org/onlinepubs/9799919799/functions/V2_chap02.html#tag_16_04_01
     // "When any stop signal (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) is generated for a process or thread, all pending SIGCONT signals for that process or any of the threads within that process shall be discarded."
     if (first_is_one_of(signal, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU)) {
-        process().for_each_thread([](Thread& thread) {
-            thread.m_pending_signals &= ~(1 << (SIGCONT - 1));
-        });
+        process().discard_pending_signals(1 << (SIGCONT - 1));
     }
 
     // https://pubs.opengroup.org/onlinepubs/9799919799/functions/V2_chap02.html#tag_16_04_01
     // "Conversely, when SIGCONT is generated for a process or thread, all pending stop signals for that process or any of the threads within that process shall be discarded."
     if (signal == SIGCONT) {
-        process().for_each_thread([](Thread& thread) {
-            static constexpr u32 STOP_SIGNAL_MASK = (1 << (SIGSTOP - 1)) | (1 << (SIGTSTP - 1)) | (1 << (SIGTTIN - 1)) | (1 << (SIGTTOU - 1));
-            thread.m_pending_signals &= ~STOP_SIGNAL_MASK;
-        });
+        static constexpr u32 STOP_SIGNAL_MASK = (1 << (SIGSTOP - 1)) | (1 << (SIGTSTP - 1)) | (1 << (SIGTTIN - 1)) | (1 << (SIGTTOU - 1));
+        process().discard_pending_signals(STOP_SIGNAL_MASK);
     }
 
-    if constexpr (SIGNAL_DEBUG) {
-        if (sender)
-            dbgln("Signal: {} sent {} to {}", *sender, signal, process());
-        else
-            dbgln("Signal: Kernel sent {} to {}", signal, process());
-    }
+    dbgln_if(SIGNAL_DEBUG, "Signal: PID {} sent {} to {}", sender, signal, process());
 
-    m_pending_signals |= 1 << (signal - 1);
-    m_signal_senders[signal] = sender ? sender->pid() : pid();
+    u32 signal_bit = 1u << (signal - 1);
+    m_pending_signals |= signal_bit;
+    if (target == SignalTarget::Process)
+        m_pending_process_signals |= signal_bit;
+    else
+        m_pending_process_signals &= ~signal_bit;
+    m_signal_senders[signal] = sender;
     m_have_any_unmasked_pending_signals.store((pending_signals_for_state() & ~m_signal_mask) != 0, AK::memory_order_release);
     m_signal_blocker_set.unblock_all_blockers_whose_conditions_are_met();
 
@@ -718,7 +720,44 @@ void Thread::set_signal_mask_while_locked(u32 signal_mask)
 {
     VERIFY(g_scheduler_lock.is_locked_by_current_processor());
     m_signal_mask = signal_mask & ~UNBLOCKABLE_SIGNALS;
+
+    // Take the signals that nobody could receive until now.
+    if (u32 claimed_signals = m_process->m_unclaimed_signals & ~m_signal_mask; claimed_signals != 0 && !m_should_die) {
+        for (u8 signal = 1; signal < NSIG; ++signal) {
+            if ((claimed_signals & (1u << (signal - 1))) != 0)
+                m_signal_senders[signal] = m_process->m_unclaimed_signal_senders[signal];
+        }
+        m_process->m_unclaimed_signals &= ~claimed_signals;
+        m_pending_signals |= claimed_signals;
+        m_pending_process_signals |= claimed_signals;
+    }
+
     m_have_any_unmasked_pending_signals.store((pending_signals_for_state() & ~m_signal_mask) != 0, AK::memory_order_release);
+}
+
+bool Thread::can_receive_process_signal(u8 signal) const
+{
+    VERIFY(g_scheduler_lock.is_locked_by_current_processor());
+    return !m_should_die && !first_is_one_of(m_state, State::Invalid, State::Dying, State::Dead) && !is_signal_masked(signal);
+}
+
+// Another thread may be able to receive a process signal that we have blocked, or won't handle since we are about to die.
+void Thread::hand_over_process_signals_we_can_not_receive()
+{
+    SpinlockLocker lock(g_scheduler_lock);
+    u32 signals = m_pending_signals & m_pending_process_signals;
+    if (!m_should_die)
+        signals &= m_signal_mask;
+    if (signals == 0)
+        return;
+
+    m_pending_signals &= ~signals;
+    m_pending_process_signals &= ~signals;
+    m_have_any_unmasked_pending_signals.store((pending_signals_for_state() & ~m_signal_mask) != 0, AK::memory_order_release);
+    for (u8 signal = 1; signal < NSIG; ++signal) {
+        if ((signals & (1u << (signal - 1))) != 0)
+            (void)process().send_signal(signal, m_signal_senders[signal]);
+    }
 }
 
 u32 Thread::update_signal_mask(u32 signal_mask)
@@ -726,6 +765,7 @@ u32 Thread::update_signal_mask(u32 signal_mask)
     SpinlockLocker lock(g_scheduler_lock);
     auto previous_signal_mask = m_signal_mask;
     set_signal_mask_while_locked(signal_mask);
+    hand_over_process_signals_we_can_not_receive();
     return previous_signal_mask;
 }
 
@@ -740,6 +780,7 @@ u32 Thread::signal_mask_block(sigset_t signal_set, bool block)
     SpinlockLocker lock(g_scheduler_lock);
     auto previous_signal_mask = m_signal_mask;
     set_signal_mask_while_locked(block ? m_signal_mask | signal_set : m_signal_mask & ~signal_set);
+    hand_over_process_signals_we_can_not_receive();
     return previous_signal_mask;
 }
 
@@ -929,6 +970,7 @@ DispatchSignalResult Thread::dispatch_signal(u8 signal, Optional<SignalFaultInfo
 
     // Mark this signal as handled.
     m_pending_signals &= ~(1 << (signal - 1));
+    m_pending_process_signals &= ~(1 << (signal - 1));
     m_have_any_unmasked_pending_signals.store((m_pending_signals & ~m_signal_mask) != 0, AK::memory_order_release);
 
     auto& process = this->process();
