@@ -292,7 +292,14 @@ bool Region::map_individual_page_impl(size_t page_index, ShouldLockVMObject shou
 
 bool Region::remap_vmobject_page(size_t page_index, NonnullRefPtr<PhysicalRAMPage> physical_page, ShouldLockVMObject should_lock_vmobject)
 {
-    SpinlockLocker page_lock(m_page_directory->get_lock());
+    // The VMObject may be used by other address spaces, which don't prevent this region from being mapped or unmapped right now.
+    // If it's not mapped yet, map() will take the current state of the VMObject into account.
+    auto page_directory = m_page_directory;
+    if (!page_directory)
+        return true;
+    SpinlockLocker page_lock(page_directory->get_lock());
+    if (!m_page_directory)
+        return true;
 
     // NOTE: `page_index` is a VMObject page index, so first we convert it to a Region page index.
     if (!translate_vmobject_page(page_index))
@@ -333,6 +340,14 @@ void Region::set_page_directory(PageDirectory& page_directory)
 
 ErrorOr<void> Region::map_impl(PageDirectory& page_directory, ShouldLockVMObject should_lock_vmobject, ShouldFlushTLB should_flush_tlb, bool readable, bool writeable)
 {
+    // Page fault handlers and VMObject::remap_regions() lock the VMObject before the page directory. We need to use the same
+    // order, or two processors could wait for each other forever. This also keeps the VMObject unchanged while we are mapping it.
+    if (should_lock_vmobject == ShouldLockVMObject::Yes) {
+        SpinlockLocker vmobject_lock(vmobject().m_lock);
+        return map_impl(page_directory, ShouldLockVMObject::No, should_flush_tlb, readable, writeable);
+    }
+
+    VERIFY(vmobject().m_lock.is_locked());
     SpinlockLocker page_lock(page_directory.get_lock());
 
     // FIXME: Find a better place for this sanity check(?)
@@ -416,12 +431,19 @@ ErrorOr<void> Region::map(PageDirectory& page_directory, PhysicalAddress paddr, 
 
 void Region::remap_impl(ShouldLockVMObject should_lock_vmobject)
 {
-    VERIFY(m_page_directory);
+    // See remap_vmobject_page().
+    auto page_directory = m_page_directory;
+    if (!page_directory)
+        return;
+    SpinlockLocker page_lock(page_directory->get_lock());
+    if (!m_page_directory)
+        return;
+
     ErrorOr<void> result;
     if (m_vmobject->is_mmio())
-        result = map(*m_page_directory, static_cast<MMIOVMObject const&>(*m_vmobject).base_address());
+        result = map(*page_directory, static_cast<MMIOVMObject const&>(*m_vmobject).base_address());
     else
-        result = map_impl(*m_page_directory, should_lock_vmobject, ShouldFlushTLB::Yes, is_readable(), is_writable());
+        result = map_impl(*page_directory, should_lock_vmobject, ShouldFlushTLB::Yes, is_readable(), is_writable());
     if (result.is_error())
         TODO();
 }
