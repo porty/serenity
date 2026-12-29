@@ -52,6 +52,7 @@ set(LIBTEST_BASED_SOURCES
     TestPtrace.cpp
     TestKernelAlarm.cpp
     TestKernelFilePermissions.cpp
+    TestDiskReadWithSignals.cpp
     TestExecWithThreads.cpp
     TestFutexRequeue.cpp
     TestKernelPledge.cpp

@@ -51,14 +51,16 @@ void AsyncDeviceRequest::request_finished()
     m_queue.wake_all();
 }
 
-auto AsyncDeviceRequest::wait(Duration* timeout) -> RequestWaitResult
+auto AsyncDeviceRequest::wait() -> RequestResult
 {
     VERIFY(!m_parent_request);
-    auto request_result = get_request_result();
-    if (is_completed_result(request_result))
-        return { request_result, Thread::BlockResult::NotBlocked };
-    auto wait_result = m_queue.wait_on(Thread::BlockTimeout(false, timeout), name());
-    return { get_request_result(), wait_result };
+    for (;;) {
+        auto request_result = get_request_result();
+        if (is_completed_result(request_result))
+            return request_result;
+        // NOTE: This still returns early if the thread is killed, but only once.
+        m_queue.wait_uninterruptibly(name());
+    }
 }
 
 auto AsyncDeviceRequest::get_request_result() const -> RequestResult

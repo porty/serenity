@@ -120,12 +120,13 @@ Thread::BlockResult Thread::block_impl(BlockTimeout const& timeout, Blocker& blo
     // Don't let signals unblock threads that are blocked inside a page fault handler.
     // This prevents threads from EINTR'ing the inode read in an inode page fault.
     // FIXME: There's probably a better way to solve this.
-    if (has_unmasked_pending_signals() && !is_handling_page_fault())
+    bool can_be_interrupted = blocker.can_be_interrupted() && !is_handling_page_fault();
+    if (has_unmasked_pending_signals() && can_be_interrupted)
         return BlockResult::InterruptedBySignal;
 
     // set_should_die() only wakes up threads that are blocked already. So if we were killed just before getting here, nobody would
     // wake us up anymore.
-    if (m_should_die && blocker.can_be_interrupted() && !is_handling_page_fault())
+    if (m_should_die && can_be_interrupted)
         return BlockResult::InterruptedByDeath;
 
     SpinlockLocker block_lock(m_block_lock);

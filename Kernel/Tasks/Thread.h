@@ -444,11 +444,17 @@ public:
 
     class DeprecatedWaitQueueBlocker final : public Blocker {
     public:
-        explicit DeprecatedWaitQueueBlocker(DeprecatedWaitQueue&, StringView block_reason = {});
+        enum class Interruptible {
+            No,
+            Yes,
+        };
+
+        explicit DeprecatedWaitQueueBlocker(DeprecatedWaitQueue&, StringView block_reason = {}, Interruptible = Interruptible::Yes);
         virtual ~DeprecatedWaitQueueBlocker();
 
         virtual Type blocker_type() const override { return Type::Queue; }
-        virtual StringView state_string() const override { return m_block_reason.is_null() ? m_block_reason : "Queue"sv; }
+        virtual StringView state_string() const override { return m_block_reason.is_null() ? "Queue"sv : m_block_reason; }
+        virtual bool can_be_interrupted() const override { return m_interruptible == Interruptible::Yes; }
         virtual void will_unblock_immediately_without_blocking(UnblockImmediatelyReason) override { }
         virtual bool setup_blocker() override;
 
@@ -457,6 +463,7 @@ public:
     protected:
         DeprecatedWaitQueue& m_wait_queue;
         StringView m_block_reason;
+        Interruptible m_interruptible;
         bool m_did_unblock { false };
     };
 

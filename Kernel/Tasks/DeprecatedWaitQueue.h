@@ -30,6 +30,12 @@ public:
         (void)Thread::current()->block<Thread::DeprecatedWaitQueueBlocker>({}, *this, forward<Args>(args)...);
     }
 
+    // Neither signals nor timeouts end this wait. The thread being killed does, so callers have to check their condition in a loop.
+    void wait_uninterruptibly(StringView block_reason)
+    {
+        (void)Thread::current()->block<Thread::DeprecatedWaitQueueBlocker>({}, *this, block_reason, Thread::DeprecatedWaitQueueBlocker::Interruptible::No);
+    }
+
 protected:
     virtual bool should_add_blocker(Thread::Blocker& b, void*) override;
 
