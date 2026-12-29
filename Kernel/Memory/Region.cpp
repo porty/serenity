@@ -554,6 +554,14 @@ PageFaultResponse Region::handle_fault(PageFault const& fault)
     // Otherwise this is case b) and we should panic :^(.
 
     {
+        // The page can become copy-on-write (again) at any time if another thread calls fork(). And if another thread is still
+        // handling a fault for this page, it might not have updated the page table yet. Both happens with the VMObject locked.
+        SpinlockLocker vmobject_locker(vmobject().m_lock);
+        if (fault.is_write() && should_cow(page_index_in_region)) {
+            // The next page fault takes care of it.
+            return PageFaultResponse::Continue;
+        }
+
         SpinlockLocker locker(m_page_directory->get_lock());
         auto* page_table_entry = MM.pte(*m_page_directory, fault.vaddr());
 
@@ -670,6 +678,13 @@ PageFaultResponse Region::handle_cow_fault(size_t page_index_in_region)
     SpinlockLocker cow_locker(s_cow_lock);
 
     SpinlockLocker vmobject_locker(vmobject().m_lock);
+
+    // Another thread may have handled a fault for this page before we got the lock.
+    if (!should_cow(page_index_in_region)) {
+        if (!remap_vmobject_page(page_index_in_vmobject, *physical_page_slot(page_index_in_region)))
+            return PageFaultResponse::OutOfMemory;
+        return PageFaultResponse::Continue;
+    }
 
     // The process we shared the page with can drop it at any time, so keep it alive until no other processor can use it through this region.
     RefPtr<PhysicalRAMPage> replaced_page;
