@@ -1143,7 +1143,10 @@ ErrorOr<NonnullRefPtr<Custody>> VirtualFileSystem::resolve_path_without_veil(VFS
 
             TRY(validate_path_against_process_veil(*custody, options));
 
-            auto symlink_target = TRY(child_inode->resolve_as_link(vfs_root_context, credentials, parent, out_parent, options, symlink_recursion_level + 1));
+            // The no-follow options and the parent of a missing file only concern the last component of the whole path.
+            auto symlink_options = have_more_parts ? options & ~(O_NOFOLLOW | O_NOFOLLOW_NOERROR) : options;
+            auto* symlink_out_parent = have_more_parts ? nullptr : out_parent;
+            auto symlink_target = TRY(child_inode->resolve_as_link(vfs_root_context, credentials, parent, symlink_out_parent, symlink_options, symlink_recursion_level + 1));
             if (!have_more_parts)
                 return symlink_target;
 
