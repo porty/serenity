@@ -123,7 +123,7 @@ ErrorOr<FlatPtr> Process::sys$sigreturn(RegisterState& registers)
 
     auto saved_return_value = TRY(copy_typed_from_user<FlatPtr>(stack_ptr));
 
-    Thread::current()->m_signal_mask = ucontext.uc_sigmask;
+    Thread::current()->update_signal_mask(ucontext.uc_sigmask);
     Thread::current()->m_currently_handled_signal = 0;
 #if ARCH(X86_64)
     auto sp = registers.rsp;

@@ -714,12 +714,18 @@ void Thread::send_signal(u8 signal, [[maybe_unused]] Process* sender)
     }
 }
 
+void Thread::set_signal_mask_while_locked(u32 signal_mask)
+{
+    VERIFY(g_scheduler_lock.is_locked_by_current_processor());
+    m_signal_mask = signal_mask & ~UNBLOCKABLE_SIGNALS;
+    m_have_any_unmasked_pending_signals.store((pending_signals_for_state() & ~m_signal_mask) != 0, AK::memory_order_release);
+}
+
 u32 Thread::update_signal_mask(u32 signal_mask)
 {
     SpinlockLocker lock(g_scheduler_lock);
     auto previous_signal_mask = m_signal_mask;
-    m_signal_mask = signal_mask;
-    m_have_any_unmasked_pending_signals.store((pending_signals_for_state() & ~m_signal_mask) != 0, AK::memory_order_release);
+    set_signal_mask_while_locked(signal_mask);
     return previous_signal_mask;
 }
 
@@ -733,11 +739,7 @@ u32 Thread::signal_mask_block(sigset_t signal_set, bool block)
 {
     SpinlockLocker lock(g_scheduler_lock);
     auto previous_signal_mask = m_signal_mask;
-    if (block)
-        m_signal_mask |= signal_set;
-    else
-        m_signal_mask &= ~signal_set;
-    m_have_any_unmasked_pending_signals.store((pending_signals_for_state() & ~m_signal_mask) != 0, AK::memory_order_release);
+    set_signal_mask_while_locked(block ? m_signal_mask | signal_set : m_signal_mask & ~signal_set);
     return previous_signal_mask;
 }
 
@@ -994,7 +996,7 @@ DispatchSignalResult Thread::dispatch_signal(u8 signal, Optional<SignalFaultInfo
     else
         new_signal_mask |= 1 << (signal - 1);
 
-    m_signal_mask |= new_signal_mask;
+    m_signal_mask |= new_signal_mask & ~UNBLOCKABLE_SIGNALS;
     m_have_any_unmasked_pending_signals.store((m_pending_signals & ~m_signal_mask) != 0, AK::memory_order_release);
 
     bool use_alternative_stack = ((action.flags & SA_ONSTACK) != 0) && m_alternative_signal_stack.has_value() && !is_in_alternative_signal_stack();

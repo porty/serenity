@@ -872,11 +872,15 @@ public:
         FlatPtr address;
     };
 
+    // "It is not possible to block SIGKILL or SIGSTOP."
+    static constexpr u32 UNBLOCKABLE_SIGNALS = (1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1));
+
     void send_urgent_signal_to_self(u8 signal, Optional<SignalFaultInfo> info = {});
     void send_signal(u8 signal, Process* sender);
 
     u32 update_signal_mask(u32 signal_mask);
     u32 signal_mask_block(sigset_t signal_set, bool block);
+    void set_signal_mask_while_locked(u32 signal_mask);
     u32 signal_mask() const;
     void reset_signals_for_exec();
 
