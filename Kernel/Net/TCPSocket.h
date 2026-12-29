@@ -16,7 +16,7 @@
 #include <Kernel/Library/LockWeakPtr.h>
 #include <Kernel/Locking/MutexProtected.h>
 #include <Kernel/Net/IP/Socket.h>
-#include <Kernel/Time/TimerQueue.h>
+#include <Kernel/Time/TimeManagement.h>
 
 namespace Kernel {
 
@@ -168,6 +168,11 @@ public:
 
     void retransmit_packets();
 
+    // Closes the sockets that have been in TimeWait for long enough.
+    static void close_expired_sockets();
+    // Lets a new connection use our tuple while something may still hold a reference to us.
+    void release_tuple();
+
     virtual ErrorOr<void> close() override;
 
     virtual bool can_write(OpenFileDescription const&, u64) const override;
@@ -181,7 +186,7 @@ protected:
     void set_direction(Direction direction) { m_direction = direction; }
 
 private:
-    explicit TCPSocket(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer, NonnullOwnPtr<KBuffer> scratch_buffer, NonnullRefPtr<Timer> timer);
+    explicit TCPSocket(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer, NonnullOwnPtr<KBuffer> scratch_buffer);
     virtual StringView class_name() const override { return "TCPSocket"sv; }
 
     virtual void shut_down_for_writing() override;
@@ -259,7 +264,7 @@ private:
 
     Optional<IPv4SocketTuple> m_registered_socket_tuple;
 
-    NonnullRefPtr<Timer> m_timer;
+    MonotonicTime m_time_wait_deadline;
 
 public:
     using RetransmitList = IntrusiveList<&TCPSocket::m_retransmit_list_node>;

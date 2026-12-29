@@ -28,6 +28,7 @@
 #include <Kernel/Net/UDPSocket.h>
 #include <Kernel/Tasks/Process.h>
 #include <Kernel/Tasks/WaitQueue.h>
+#include <Kernel/Time/TimerQueue.h>
 
 namespace Kernel {
 
@@ -98,9 +99,15 @@ void NetworkTask_main(void*)
 
     meta.buffer = (u8*)buffer_region->vaddr().get();
 
+    auto last_expiry_check = TimeManagement::the().monotonic_time();
     while (!Process::current().is_dying()) {
         flush_delayed_tcp_acks();
         retransmit_tcp_packets();
+
+        if (auto now = TimeManagement::the().monotonic_time(); now - last_expiry_check >= Duration::from_milliseconds(500)) {
+            last_expiry_check = now;
+            TCPSocket::close_expired_sockets();
+        }
 
         auto timeout_callback = [&wait_state, &packet_wait_queue] {
             wait_state.with([](WaitState& state) { state.timeout_expired = true; });
@@ -664,9 +671,21 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
         (void)socket->send_tcp_packet(TCPFlags::RST | TCPFlags::ACK);
         return;
     case TCPSocket::State::TimeWait:
-        dbgln("handle_tcp: unexpected flags in TimeWait state ({:x}) for socket with tuple {}", tcp_packet.flags(), tuple.to_string());
-        (void)socket->send_tcp_packet(TCPFlags::RST);
-        socket->set_state(TCPSocket::State::Closed);
+        if (tcp_packet.has_rst()) {
+            socket->set_state(TCPSocket::State::Closed);
+            return;
+        }
+        if (tcp_packet.flags() == TCPFlags::SYN && static_cast<i32>(tcp_packet.sequence_number() - socket->ack_number()) > 0) {
+            // RFC 1122 4.2.2.13: This is a new connection that uses the same ports, since its sequence number is larger than
+            // everything we got from the old one. So forget about that one, and let the listening socket handle the packet.
+            socket->set_state(TCPSocket::State::Closed);
+            socket->release_tuple();
+            locker.unlock();
+            return handle_tcp(ipv4_packet, packet_timestamp, adapter);
+        }
+        // The peer didn't get our last ACK, or this is an old packet. There's no need to respond to a delayed ACK.
+        if (tcp_packet.has_syn() || tcp_packet.has_fin() || payload_size > 0)
+            (void)socket->send_ack(true);
         return;
     case TCPSocket::State::Listen:
         switch (tcp_packet.flags()) {

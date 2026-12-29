@@ -6,6 +6,7 @@
 
 #include <AK/GenericShorthands.h>
 #include <AK/Singleton.h>
+#include <AK/SipHash.h>
 #include <AK/Time.h>
 #include <Kernel/Debug.h>
 #include <Kernel/Devices/Generic/RandomDevice.h>
@@ -84,20 +85,9 @@ void TCPSocket::set_state(State new_state)
         // sockets in this state, which would use up the kernel's address space.
         drop_scratch_buffer();
 
-        auto deadline = TimeManagement::the().current_time(CLOCK_MONOTONIC_COARSE) + maximum_segment_lifetime;
-        auto timer_was_added = TimerQueue::the().add_timer_without_id(*m_timer, CLOCK_MONOTONIC_COARSE, deadline, [&]() {
-            dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket({}) TimeWait timer elpased", this);
-            if (m_state == State::TimeWait) {
-                m_state = State::Closed;
-                do_state_closed();
-            }
-        });
-
-        if (!timer_was_added) [[unlikely]] {
-            dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket({}) TimeWait timer deadline is in the past", this);
-            m_state = State::Closed;
-            new_state = State::Closed;
-        }
+        // NOTE: The network task closes the socket after that, see close_expired_sockets(). A timer can't do that, since closing and
+        //       destroying a socket can block.
+        m_time_wait_deadline = TimeManagement::the().monotonic_time() + maximum_segment_lifetime;
     }
 
     if (new_state == State::Closed)
@@ -129,6 +119,38 @@ static Singleton<MutexProtected<HashMap<IPv4SocketTuple, TCPSocket*>>> s_socket_
 MutexProtected<HashMap<IPv4SocketTuple, TCPSocket*>>& TCPSocket::sockets_by_tuple()
 {
     return *s_socket_tuples;
+}
+
+void TCPSocket::close_expired_sockets()
+{
+    auto now = TimeManagement::the().monotonic_time();
+
+    // We must keep the sockets alive until after we've unlocked the hash table, as closing them removes them from it.
+    Vector<NonnullRefPtr<TCPSocket>, 16> expired_sockets;
+    closing_sockets().with_shared([&](auto const& table) {
+        for (auto const& it : table) {
+            if (it.value->state() != State::TimeWait || now < it.value->m_time_wait_deadline)
+                continue;
+            // If we run out of memory we take care of the remaining ones next time.
+            if (expired_sockets.try_append(*it.value).is_error())
+                break;
+        }
+    });
+
+    for (auto& socket : expired_sockets) {
+        MutexLocker locker(socket->mutex());
+        if (socket->state() == State::TimeWait)
+            socket->set_state(State::Closed);
+    }
+}
+
+void TCPSocket::release_tuple()
+{
+    sockets_by_tuple().with_exclusive([&](auto& table) {
+        if (m_registered_socket_tuple.has_value() && table.get(*m_registered_socket_tuple).value_or(nullptr) == this)
+            table.remove(*m_registered_socket_tuple);
+        m_registered_socket_tuple.clear();
+    });
 }
 
 RefPtr<TCPSocket> TCPSocket::from_tuple(IPv4SocketTuple const& tuple)
@@ -193,11 +215,11 @@ void TCPSocket::release_for_accept(NonnullRefPtr<TCPSocket> socket)
     [[maybe_unused]] auto rc = queue_connection_from(move(socket));
 }
 
-TCPSocket::TCPSocket(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer, NonnullOwnPtr<KBuffer> scratch_buffer, NonnullRefPtr<Timer> timer)
+TCPSocket::TCPSocket(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer, NonnullOwnPtr<KBuffer> scratch_buffer)
     : IPv4Socket(SOCK_STREAM, protocol, move(receive_buffer), move(scratch_buffer))
     , m_last_ack_sent_time(TimeManagement::the().monotonic_time())
     , m_last_retransmit_time(TimeManagement::the().monotonic_time())
-    , m_timer(timer)
+    , m_time_wait_deadline(TimeManagement::the().monotonic_time())
 {
 }
 
@@ -212,8 +234,7 @@ ErrorOr<NonnullRefPtr<TCPSocket>> TCPSocket::try_create(int protocol, NonnullOwn
 {
     // Note: Scratch buffer is only used for SOCK_STREAM sockets.
     auto scratch_buffer = TRY(KBuffer::try_create_with_size("TCPSocket: Scratch buffer"sv, 65536));
-    auto timer = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) Timer));
-    return adopt_nonnull_ref_or_enomem(new (nothrow) TCPSocket(protocol, move(receive_buffer), move(scratch_buffer), timer));
+    return adopt_nonnull_ref_or_enomem(new (nothrow) TCPSocket(protocol, move(receive_buffer), move(scratch_buffer)));
 }
 
 ErrorOr<size_t> TCPSocket::protocol_size(ReadonlyBytes raw_ipv4_packet)
@@ -564,6 +585,22 @@ ErrorOr<void> TCPSocket::protocol_listen()
     return {};
 }
 
+static u32 generate_initial_sequence_number(IPv4SocketTuple const& tuple)
+{
+    // RFC 6528: Sequence numbers must not be predictable, but they have to increase for consecutive connections with the same
+    // addresses and ports. That's how the peer can tell a new connection from an old packet if it is still in TimeWait.
+    struct [[gnu::packed]] {
+        u32 local_address;
+        u32 peer_address;
+        u16 local_port;
+        u16 peer_port;
+    } const input { tuple.local_address().to_u32(), tuple.peer_address().to_u32(), tuple.local_port(), tuple.peer_port() };
+    // NOTE: This uses a random key that is generated at boot.
+    auto offset = sip_hash_bytes<4, 8>({ &input, sizeof(input) });
+    auto ticks = TimeManagement::the().monotonic_time().nanoseconds() / 64;
+    return static_cast<u32>(offset + static_cast<u64>(ticks));
+}
+
 ErrorOr<void> TCPSocket::protocol_connect(OpenFileDescription& description)
 {
     MutexLocker locker(mutex());
@@ -591,7 +628,7 @@ ErrorOr<void> TCPSocket::protocol_connect(OpenFileDescription& description)
         m_registered_socket_tuple = tuple();
     }
 
-    m_sequence_number = get_good_random<u32>();
+    m_sequence_number = generate_initial_sequence_number(tuple());
     m_ack_number = 0;
 
     set_setup_state(SetupState::InProgress);
