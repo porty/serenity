@@ -522,6 +522,14 @@ void Scheduler::idle_loop(void*)
         if (result == ScheduleResult::NoRunnableThreadFound) {
             // If there is no runnable thread, go to sleep until we get an interrupt.
 
+            // Other processors only send us an interrupt for a new runnable thread if we are marked as idle.
+            // So check again after doing that, as we would miss a thread that became runnable just before.
+            proc.idle_begin();
+            if (peek_next_runnable_thread()) {
+                proc.idle_end();
+                continue;
+            }
+
             // This function causes the processor to go to sleep while interrupts are still disabled.
             // After going to sleep, it will listen for interrupts, and if it receives one, it will wake up again.
             // Subsequently, the interrupt handler for the received interrupt will be called.
