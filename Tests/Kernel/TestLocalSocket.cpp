@@ -6,6 +6,7 @@
 
 #include <LibTest/TestCase.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -35,4 +36,21 @@ TEST_CASE(nonblocking_connect_before_accept)
     EXPECT_EQ(close(client), 0);
     EXPECT_EQ(close(listener), 0);
     EXPECT_EQ(unlink(address.sun_path), 0);
+}
+
+TEST_CASE(descriptor_status_flags)
+{
+    int fds[2];
+    VERIFY(pipe2(fds, O_NONBLOCK) == 0);
+    EXPECT_EQ(fcntl(fds[0], F_GETFL), O_RDONLY | O_NONBLOCK);
+    EXPECT_EQ(fcntl(fds[1], F_GETFL), O_WRONLY | O_NONBLOCK);
+    EXPECT_EQ(fcntl(fds[1], F_SETFL, 0), 0);
+    EXPECT_EQ(fcntl(fds[1], F_GETFL), O_WRONLY);
+    close(fds[0]);
+    close(fds[1]);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    VERIFY(fd >= 0);
+    EXPECT_EQ(fcntl(fd, F_GETFL), O_RDWR | O_NONBLOCK);
+    close(fd);
 }

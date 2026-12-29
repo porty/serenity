@@ -540,7 +540,18 @@ bool OpenFileDescription::should_append() const
 
 u32 OpenFileDescription::file_flags() const
 {
-    return m_state.with([](auto& state) { return state.file_flags; });
+    return m_state.with([](auto& state) {
+        // Pipes and sockets set these properties directly, without open().
+        // F_SETFL may also have omitted the immutable access mode.
+        auto flags = state.file_flags & ~(O_ACCMODE | O_NONBLOCK);
+        if (state.readable)
+            flags |= O_RDONLY;
+        if (state.writable)
+            flags |= O_WRONLY;
+        if (!state.is_blocking)
+            flags |= O_NONBLOCK;
+        return flags;
+    });
 }
 
 FIFO::Direction OpenFileDescription::fifo_direction() const
