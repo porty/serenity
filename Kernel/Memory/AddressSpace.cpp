@@ -260,10 +260,10 @@ ErrorOr<Vector<Region*, 4>> AddressSpace::find_regions_intersecting(VirtualRange
     Vector<Region*, 4> regions = {};
     size_t total_size_collected = 0;
 
+    // If there is no region at or below the start of the range, the first region may still intersect the rest of it.
     auto* found_region = m_region_tree.regions().find_largest_not_above(range.base().get());
-    if (!found_region)
-        return regions;
-    for (auto iter = m_region_tree.regions().begin_from(*found_region); !iter.is_end(); ++iter) {
+    auto iter = found_region ? m_region_tree.regions().begin_from(*found_region) : m_region_tree.regions().begin();
+    for (; !iter.is_end(); ++iter) {
         auto const& iter_range = (*iter).range();
         if (iter_range.end() <= range.base())
             continue;

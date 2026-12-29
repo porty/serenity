@@ -64,3 +64,18 @@ TEST_CASE(mprotect_range_spanning_adjacent_regions)
     EXPECT_EQ(mprotect(base + 4 * page_size, 4 * page_size, PROT_READ), 0);
     EXPECT_EQ(munmap(base, 8 * page_size), 0);
 }
+
+TEST_CASE(munmap_range_starting_below_the_first_region)
+{
+    auto page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    // Nothing else is mapped this low, so there is no region at or below the start of the range.
+    auto* page = reinterpret_cast<u8*>(0x200000);
+    VERIFY(mmap(page, page_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0) == page);
+
+    EXPECT_EQ(munmap(page - page_size, 2 * page_size), 0);
+
+    // This only succeeds if the page has been unmapped.
+    auto* result = mmap(page, page_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+    EXPECT_EQ(result, page);
+    EXPECT_EQ(munmap(page, page_size), 0);
+}
