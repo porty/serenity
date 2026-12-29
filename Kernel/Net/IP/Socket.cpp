@@ -277,6 +277,7 @@ ErrorOr<size_t> IPv4Socket::receive_byte_buffered(OpenFileDescription& descripti
         }
     }
 
+    auto old_space = available_space_in_receive_buffer();
     ErrorOr<size_t> nreceived_or_error { 0 };
     if (flags & MSG_PEEK)
         nreceived_or_error = m_receive_buffer->peek(buffer, buffer_length);
@@ -287,6 +288,10 @@ ErrorOr<size_t> IPv4Socket::receive_byte_buffered(OpenFileDescription& descripti
         Thread::current()->did_ipv4_socket_read(nreceived_or_error.value());
 
     set_can_read(!m_receive_buffer->is_empty());
+    // A DoubleBuffer flip frees the write half. Announce the reopened
+    // window even if there is no more inbound traffic to acknowledge.
+    if (type() == SOCK_STREAM && available_space_in_receive_buffer() > old_space && !protocol_is_disconnected())
+        (void)static_cast<TCPSocket&>(*this).send_ack(true);
     return nreceived_or_error;
 }
 
@@ -431,7 +436,8 @@ bool IPv4Socket::did_receive(IPv4Address const& source_address, u16 source_port,
         VERIFY(m_receive_buffer);
 
         size_t space_in_receive_buffer = m_receive_buffer->space_for_writing();
-        if (packet_size > space_in_receive_buffer) {
+        auto payload_size = protocol_size(packet);
+        if (payload_size.is_error() || payload_size.value() > space_in_receive_buffer) {
             dbgln("IPv4Socket({}): did_receive refusing packet since buffer is full.", this);
             VERIFY(m_can_read);
             return false;

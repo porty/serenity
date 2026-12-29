@@ -9,6 +9,7 @@
 #include <LibCore/File.h>
 #include <LibTest/TestCase.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <sys/socket.h>
@@ -182,4 +183,43 @@ TEST_CASE(socket_connect_after_bind)
 
     unlink("/tmp/tmp-client.test");
     unlink("/tmp/tmp.test");
+}
+
+TEST_CASE(nonblocking_tcp_backpressure)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    VERIFY(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    VERIFY(listen(listener, 1) == 0);
+    socklen_t size = sizeof(address);
+    VERIFY(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(connect(client, reinterpret_cast<sockaddr*>(&address), size) == 0);
+    int server = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+    VERIFY(server >= 0);
+
+    // Do not read until the sender exhausts the receive window.
+    static char buffer[32768];
+    size_t sent = 0;
+    while (sent < 2 * MiB) {
+        auto n = write(server, buffer, sizeof(buffer));
+        if (n < 0) {
+            EXPECT_EQ(errno, EAGAIN);
+            break;
+        }
+        VERIFY(n > 0);
+        sent += n;
+    }
+    EXPECT(sent < 2 * MiB);
+    while (sent > 0) {
+        auto n = read(client, buffer, sizeof(buffer));
+        VERIFY(n > 0);
+        sent -= n;
+    }
+    pollfd pfd { server, POLLOUT, 0 };
+    EXPECT_EQ(poll(&pfd, 1, 2000), 1);
+    EXPECT(pfd.revents & POLLOUT);
+    close(server);
+    close(client);
+    close(listener);
 }

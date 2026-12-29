@@ -236,7 +236,14 @@ ErrorOr<size_t> TCPSocket::protocol_send(UserOrKernelBuffer const& data, size_t 
         return set_so_error(EHOSTUNREACH);
     size_t mss = routing_decision.adapter->mtu() - sizeof(IPv4Packet) - sizeof(TCPPacket);
 
-    data_length = min(data_length, mss);
+    // can_write() reports readiness for at least one byte. Limit the
+    // actual segment to the remaining space in the advertised window.
+    if (m_state != State::Established && m_state != State::CloseWait)
+        return set_so_error(EPIPE);
+    size_t available = m_send_window_available.load();
+    if (!available)
+        return EAGAIN;
+    data_length = min(data_length, min(mss, available));
     TRY(send_tcp_packet(TCPFlags::PSH | TCPFlags::ACK, &data, data_length, &routing_decision));
     return data_length;
 }
@@ -328,6 +335,8 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
                 return;
             }
             unacked_packets.size += payload_size;
+            auto available = m_send_window_available.load();
+            m_send_window_available.store(available > payload_size ? available - payload_size : 0);
             enqueue_for_retransmit();
         });
         if (append_failed)
@@ -352,22 +361,20 @@ void TCPSocket::receive_tcp_packet(TCPPacket const& packet, u16 size)
 
         int removed = 0;
         m_unacked_packets.with_exclusive([&](auto& unacked_packets) {
+            // Use the incoming ACK's window, including pure window updates.
+            // SYN windows are never scaled.
+            auto window = static_cast<u32>(packet.window_size()) << (packet.has_syn() ? 0 : m_send_window_scale);
             while (!unacked_packets.packets.is_empty()) {
                 auto& packet = unacked_packets.packets.first();
 
                 dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket: iterate: {}", packet.ack_number);
 
                 if (packet.ack_number <= ack_number) {
-                    auto old_adapter = packet.adapter.strong_ref();
-                    if (old_adapter)
-                        old_adapter->release_packet_buffer(*packet.buffer);
-                    TCPPacket& tcp_packet = *(TCPPacket*)(packet.buffer->buffer->data() + packet.ipv4_payload_offset);
-                    if (m_send_window_size != tcp_packet.window_size()) {
-                        m_send_window_size = tcp_packet.window_size() << m_send_window_scale;
-                    }
+                    auto& tcp_packet = *reinterpret_cast<TCPPacket*>(packet.buffer->buffer->data() + packet.ipv4_payload_offset);
                     auto payload_size = packet.buffer->buffer->data() + packet.buffer->buffer->size() - (u8*)tcp_packet.payload();
                     unacked_packets.size -= payload_size;
-                    evaluate_block_conditions();
+                    if (auto old_adapter = packet.adapter.strong_ref())
+                        old_adapter->release_packet_buffer(*packet.buffer);
                     unacked_packets.packets.take_first();
                     removed++;
                 } else {
@@ -375,6 +382,7 @@ void TCPSocket::receive_tcp_packet(TCPPacket const& packet, u16 size)
                 }
             }
 
+            m_send_window_available.store(window > unacked_packets.size ? window - unacked_packets.size : 0);
             if (unacked_packets.packets.is_empty()) {
                 m_retransmit_attempts = 0;
                 dequeue_for_retransmit();
@@ -382,6 +390,7 @@ void TCPSocket::receive_tcp_packet(TCPPacket const& packet, u16 size)
 
             dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket: receive_tcp_packet acknowledged {} packets", removed);
         });
+        evaluate_block_conditions();
     }
 
     m_packets_in++;
@@ -748,11 +757,6 @@ bool TCPSocket::can_write(OpenFileDescription const& file_description, u64 size)
     if (m_state == State::SynSent || m_state == State::SynReceived)
         return false;
 
-    if (!file_description.is_blocking())
-        return true;
-
-    return m_unacked_packets.with_shared([&](auto& unacked_packets) {
-        return unacked_packets.size + size <= m_send_window_size;
-    });
+    return m_state == State::Closed || m_send_window_available.load() > 0;
 }
 }

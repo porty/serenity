@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
@@ -248,7 +249,9 @@ private:
 
     // Default to maximum window size. receive_tcp_packet() will update from the
     // peer's advertised window size.
-    u32 m_send_window_size { 64 * KiB };
+    // Writers update this under m_unacked_packets. Readiness checks may
+    // run under the scheduler lock and must never acquire a sleeping mutex.
+    Atomic<u32> m_send_window_available { 64 * KiB };
     bool m_window_scaling_supported { false };
     size_t m_send_window_scale { 0 };
 
