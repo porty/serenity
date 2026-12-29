@@ -973,6 +973,9 @@ DispatchSignalResult Thread::dispatch_signal(u8 signal, Optional<SignalFaultInfo
         return DispatchSignalResult::Deferred;
     }
 
+    if (m_defer_signal_handlers && !action.handler_or_sigaction.is_null())
+        return DispatchSignalResult::Deferred;
+
     // Mark this signal as handled.
     m_pending_signals &= ~(1 << (signal - 1));
     m_pending_process_signals &= ~(1 << (signal - 1));

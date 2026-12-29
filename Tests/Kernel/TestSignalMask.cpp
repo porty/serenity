@@ -251,3 +251,41 @@ TEST_CASE(signal_reaches_a_thread_spinning_in_userspace)
     EXPECT(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), 0);
 }
+
+TEST_CASE(signal_stays_blocked_if_it_arrives_while_blocking_it)
+{
+    static Atomic<unsigned> s_count;
+    signal(SIGUSR1, [](int) { s_count.fetch_add(1); });
+
+    pid_t receiver = getpid();
+    pid_t sender = fork();
+    VERIFY(sender != -1);
+    if (sender == 0) {
+        while (kill(receiver, SIGUSR1) == 0) {
+        }
+        _exit(0);
+    }
+
+    unsigned unblocked = 0;
+    unsigned handled_while_blocked = 0;
+    time_t end = time(nullptr) + 5;
+    while (time(nullptr) < end) {
+        change_sigusr1_mask(SIG_BLOCK);
+        auto count = s_count.load();
+        sigset_t set;
+        pthread_sigmask(SIG_SETMASK, nullptr, &set);
+        if (!sigismember(&set, SIGUSR1))
+            ++unblocked;
+        if (s_count.load() != count)
+            ++handled_while_blocked;
+        change_sigusr1_mask(SIG_UNBLOCK);
+    }
+    change_sigusr1_mask(SIG_BLOCK);
+    EXPECT_EQ(kill(sender, SIGKILL), 0);
+    EXPECT_EQ(waitpid(sender, nullptr, 0), sender);
+    change_sigusr1_mask(SIG_UNBLOCK);
+
+    EXPECT(s_count.load() > 0);
+    EXPECT_EQ(unblocked, 0u);
+    EXPECT_EQ(handled_while_blocked, 0u);
+}

@@ -900,6 +900,7 @@ public:
     DispatchSignalResult dispatch_one_pending_signal();
     DispatchSignalResult dispatch_signal(u8 signal, Optional<SignalFaultInfo> info = {});
     void check_dispatch_pending_signal();
+    void set_defer_signal_handlers(bool defer) { m_defer_signal_handlers = defer; }
     [[nodiscard]] bool has_unmasked_pending_signals() const { return m_have_any_unmasked_pending_signals.load(AK::memory_order_consume); }
     [[nodiscard]] bool should_ignore_signal(u8 signal) const;
     [[nodiscard]] bool has_signal_handler(u8 signal) const;
@@ -1133,10 +1134,10 @@ private:
         void thread_finalizing()
         {
             SpinlockLocker lock(m_lock);
-            do_unblock_joiner();
             // A thread that was killed never called Thread::exit(), so there's no exit value to hand out. Its joiner can still be in
             // here if it was killed as well but didn't get to run yet.
             m_thread_did_exit = true;
+            do_unblock_joiner();
         }
         void* exit_value() const
         {
@@ -1205,6 +1206,7 @@ private:
     u32 m_pending_process_signals { 0 }; // The subset of m_pending_signals that was sent to the whole process.
     u8 m_currently_handled_signal { 0 };
     u32 m_signal_mask { 0 };
+    bool m_defer_signal_handlers { false };
     Optional<Memory::VirtualRange> m_alternative_signal_stack;
     SignalBlockerSet m_signal_blocker_set;
     FlatPtr m_kernel_stack_base { 0 };
