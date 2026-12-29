@@ -1159,7 +1159,9 @@ PageFaultResponse MemoryManager::handle_page_fault(PageFault const& fault)
             return PageFaultResponse::ShouldCrash;
         auto* process = page_directory->process();
         VERIFY(process);
-        region = process->address_space().with([&](auto& space) -> Region* {
+        region = process->with_address_space_of_page_directory(*page_directory, [&](AddressSpace* space) -> Region* {
+            if (!space)
+                return nullptr;
             auto* region = find_user_region_from_vaddr(*space, fault.vaddr());
             if (!region)
                 return nullptr;

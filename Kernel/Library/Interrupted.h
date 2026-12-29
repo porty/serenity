@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Error.h>
-#include <Kernel/Tasks/Process.h>
 
 namespace Kernel {
 
@@ -27,10 +26,6 @@ public:
 template<typename T>
 using InterruptedOr = ErrorOr<T, Interrupted>;
 
-inline void uninterruptible(InterruptedOr<void>&& maybe_error)
-{
-    VERIFY(Process::current().is_kernel_process());
-    VERIFY(!maybe_error.is_error());
-}
+void uninterruptible(InterruptedOr<void>&& maybe_error);
 
 }

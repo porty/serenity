@@ -168,30 +168,46 @@ UNMAP_AFTER_INIT void Process::initialize()
     create_signal_trampoline();
 }
 
-void Process::kill_threads_except_self()
+ErrorOr<void> Process::kill_threads_except_self()
 {
-    InterruptDisabler disabler;
-
     if (thread_count() <= 1)
-        return;
+        return {};
 
     auto* current_thread = Thread::current();
-    for_each_thread([&](Thread& thread) {
-        if (&thread == current_thread)
-            return;
+    {
+        SpinlockLocker lock(g_scheduler_lock);
 
-        if (auto state = thread.state(); state == Thread::State::Dead
-            || state == Thread::State::Dying)
-            return;
+        // Another thread may have done this before us.
+        if (current_thread->should_die())
+            return EINTR;
 
-        // We need to detach this thread in case it hasn't been joined
-        thread.detach();
-        thread.set_should_die();
-    });
+        for_each_thread([&](Thread& thread) {
+            if (&thread == current_thread)
+                return;
+
+            if (auto state = thread.state(); state == Thread::State::Dead
+                || state == Thread::State::Dying)
+                return;
+
+            // We need to detach this thread in case it hasn't been joined
+            thread.detach();
+            thread.set_should_die();
+        });
+    }
 
     u32 dropped_lock_count = 0;
     if (big_lock().force_unlock_exclusive_if_locked(dropped_lock_count) != LockMode::Unlocked)
         dbgln("Process {} big lock had {} locks", *this, dropped_lock_count);
+
+    // They may still be running on other processors, so wait until they are gone.
+    // They have been killed already, so this doesn't take long and signals can wait.
+    while (m_thread_removed_wait_queue.wait_until([this] { return thread_count() <= 1; }).is_error())
+        ;
+
+    // If the whole process was killed in the meantime there's no point in continuing.
+    if (current_thread->should_die())
+        return EINTR;
+    return {};
 }
 
 void Process::kill_all_threads()
@@ -1272,6 +1288,7 @@ bool Process::remove_thread(Thread& thread)
             VERIFY(thread_count_before != 0);
         });
     });
+    m_thread_removed_wait_queue.notify_all();
     return thread_count_before == 1;
 }
 

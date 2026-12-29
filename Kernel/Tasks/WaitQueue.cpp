@@ -6,12 +6,19 @@
 
 #include <AK/Badge.h>
 #include <Kernel/Library/Panic.h>
+#include <Kernel/Tasks/Process.h>
 #include <Kernel/Tasks/Scheduler.h>
 #include <Kernel/Tasks/WaitQueue.h>
 
 // This is essentially an implementation of https://read.seas.harvard.edu/cs1610/2025/doc/wait-queues
 
 namespace Kernel {
+
+void uninterruptible(InterruptedOr<void>&& maybe_error)
+{
+    VERIFY(Process::current().is_kernel_process());
+    VERIFY(!maybe_error.is_error());
+}
 
 void WaitQueue::notify_all()
 {
