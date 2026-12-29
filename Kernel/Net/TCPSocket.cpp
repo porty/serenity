@@ -76,7 +76,8 @@ void TCPSocket::set_state(State new_state)
         // Once we hit TimeWait, we are only holding the socket in case there
         // are packets on the way which we wouldn't want a new socket to get hit
         // with, so there's no point in keeping the receive buffer around.
-        drop_receive_buffer();
+        if (is_shut_down_for_reading())
+            drop_receive_buffer();
 
         auto deadline = TimeManagement::the().current_time(CLOCK_MONOTONIC_COARSE) + maximum_segment_lifetime;
         auto timer_was_added = TimerQueue::the().add_timer_without_id(*m_timer, CLOCK_MONOTONIC_COARSE, deadline, [&]() {
@@ -97,7 +98,7 @@ void TCPSocket::set_state(State new_state)
     if (new_state == State::Closed)
         do_state_closed();
 
-    if (previous_role != m_role || was_disconnected != protocol_is_disconnected())
+    if (new_state == State::Closed || previous_role != m_role || was_disconnected != protocol_is_disconnected())
         evaluate_block_conditions();
 }
 
@@ -301,7 +302,7 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
         tcp_packet.set_ack_number(m_ack_number);
     }
 
-    if (flags & TCPFlags::SYN) {
+    if (flags & (TCPFlags::SYN | TCPFlags::FIN)) {
         ++m_sequence_number;
     } else {
         m_sequence_number += payload_size;
@@ -622,8 +623,6 @@ bool TCPSocket::protocol_is_disconnected() const
     case State::Closed:
     case State::CloseWait:
     case State::LastAck:
-    case State::FinWait1:
-    case State::FinWait2:
     case State::Closing:
     case State::TimeWait:
         return true;
@@ -638,6 +637,9 @@ void TCPSocket::shut_down_for_writing()
         dbgln_if(TCP_SOCKET_DEBUG, " Sending FIN from Established and moving into FinWait1");
         (void)send_tcp_packet(TCPFlags::FIN | TCPFlags::ACK);
         set_state(State::FinWait1);
+    } else if (state() == State::CloseWait) {
+        (void)send_tcp_packet(TCPFlags::FIN | TCPFlags::ACK);
+        set_state(State::LastAck);
     } else {
         dbgln(" Shutting down TCPSocket for writing but not moving to FinWait1 since state is {}", to_string(state()));
     }
@@ -646,13 +648,14 @@ void TCPSocket::shut_down_for_writing()
 ErrorOr<void> TCPSocket::close()
 {
     MutexLocker locker(mutex());
-    auto result = IPv4Socket::close();
-    if (state() == State::CloseWait) {
-        dbgln_if(TCP_SOCKET_DEBUG, " Sending FIN from CloseWait and moving into LastAck");
-        [[maybe_unused]] auto rc = send_tcp_packet(TCPFlags::FIN | TCPFlags::ACK);
-        set_state(State::LastAck);
+    // Closing with unread data abandons the stream. A FIN advertising
+    // a zero window would leave the peer blocked indefinitely.
+    if ((state() == State::Established || state() == State::CloseWait) && has_unread_data()) {
+        (void)send_tcp_packet(TCPFlags::RST | TCPFlags::ACK);
+        set_state(State::Closed);
+        return {};
     }
-
+    auto result = IPv4Socket::close();
     if (state() != State::Closed && state() != State::Listen)
         closing_sockets().with_exclusive([&](auto& table) {
             table.set(tuple(), *this);

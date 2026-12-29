@@ -774,13 +774,12 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
             return;
         }
     case TCPSocket::State::CloseWait:
-        switch (tcp_packet.flags()) {
-        default:
-            dbgln("handle_tcp: unexpected flags in CloseWait state ({:x})", tcp_packet.flags());
-            (void)socket->send_tcp_packet(TCPFlags::RST);
+        // Our write side is still open. ACKs can advance its window.
+        if (tcp_packet.has_rst())
             socket->set_state(TCPSocket::State::Closed);
-            return;
-        }
+        else if (tcp_packet.has_fin())
+            (void)socket->send_ack(true);
+        return;
     case TCPSocket::State::LastAck:
         switch (tcp_packet.flags()) {
         case TCPFlags::ACK:
@@ -794,56 +793,34 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
             return;
         }
     case TCPSocket::State::FinWait1:
-        switch (tcp_packet.flags()) {
-        case TCPFlags::ACK:
-            socket->set_ack_number(tcp_packet.sequence_number() + payload_size);
-            socket->set_state(TCPSocket::State::FinWait2);
-            return;
-        case TCPFlags::FIN:
-            socket->set_ack_number(tcp_packet.sequence_number() + payload_size + 1);
-            socket->set_state(TCPSocket::State::Closing);
-            (void)socket->send_ack(true);
-            return;
-        case TCPFlags::FIN | TCPFlags::ACK:
-            socket->set_ack_number(tcp_packet.sequence_number() + payload_size + 1);
-            socket->set_state(TCPSocket::State::TimeWait);
-            (void)socket->send_ack(true);
-            return;
-        default:
-            dbgln("handle_tcp: unexpected flags in FinWait1 state ({:x})", tcp_packet.flags());
-            (void)socket->send_tcp_packet(TCPFlags::RST);
-            socket->set_state(TCPSocket::State::Closed);
-            return;
-        }
     case TCPSocket::State::FinWait2:
-        switch (tcp_packet.flags()) {
-        case TCPFlags::FIN | TCPFlags::ACK: // Fallthrough
-        case TCPFlags::FIN:
-            socket->set_ack_number(tcp_packet.sequence_number() + payload_size + 1);
-            socket->set_state(TCPSocket::State::TimeWait);
-            (void)socket->send_ack(true);
-            return;
-        case TCPFlags::ACK | TCPFlags::RST:
-            // FIXME: Verify that this transition is legitimate.
-            socket->set_state(TCPSocket::State::Closed);
-            return;
-        case TCPFlags::ACK:
-            if (payload_size) {
-                if (socket->did_receive(ipv4_packet.source(), tcp_packet.source_port(), { &ipv4_packet, sizeof(IPv4Packet) + ipv4_packet.payload_size() }, packet_timestamp)) {
-                    socket->set_ack_number(tcp_packet.sequence_number() + payload_size + 1);
-                    dbgln_if(TCP_DEBUG, "Got packet with ack_no={}, seq_no={}, payload_size={}, acking it with new ack_no={}, seq_no={}",
-                        tcp_packet.ack_number(), tcp_packet.sequence_number(), payload_size, socket->ack_number(), socket->sequence_number());
-                    send_delayed_tcp_ack(*socket);
-                }
-            }
-            return;
-
-        default:
-            dbgln("handle_tcp: unexpected flags in FinWait2 state ({:x})", tcp_packet.flags());
-            (void)socket->send_tcp_packet(TCPFlags::RST);
+        if (tcp_packet.has_rst()) {
             socket->set_state(TCPSocket::State::Closed);
             return;
         }
+        if (tcp_packet.has_ack() && tcp_packet.ack_number() == socket->sequence_number())
+            socket->set_state(TCPSocket::State::FinWait2);
+        if (tcp_packet.sequence_number() != socket->ack_number()) {
+            (void)socket->send_ack(true);
+            return;
+        }
+        if (payload_size) {
+            if (socket->is_shut_down_for_reading()) {
+                (void)socket->send_tcp_packet(TCPFlags::RST | TCPFlags::ACK);
+                socket->set_state(TCPSocket::State::Closed);
+                return;
+            }
+            if (!socket->did_receive(ipv4_packet.source(), tcp_packet.source_port(), { &ipv4_packet, sizeof(IPv4Packet) + ipv4_packet.payload_size() }, packet_timestamp))
+                return;
+            socket->set_ack_number(tcp_packet.sequence_number() + payload_size);
+        }
+        if (tcp_packet.has_fin()) {
+            socket->set_ack_number(socket->ack_number() + 1);
+            socket->set_state(socket->state() == TCPSocket::State::FinWait2 ? TCPSocket::State::TimeWait : TCPSocket::State::Closing);
+        }
+        if (payload_size || tcp_packet.has_fin())
+            (void)socket->send_ack(true);
+        return;
     case TCPSocket::State::Closing:
         switch (tcp_packet.flags()) {
         case TCPFlags::ACK:
@@ -881,7 +858,6 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
             socket->set_ack_number(tcp_packet.sequence_number() + payload_size + 1);
             send_delayed_tcp_ack(*socket);
             socket->set_state(TCPSocket::State::CloseWait);
-            socket->set_connected(false);
             return;
         }
 

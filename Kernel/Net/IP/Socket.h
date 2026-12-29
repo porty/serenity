@@ -92,6 +92,7 @@ protected:
 
     static ErrorOr<NonnullOwnPtr<DoubleBuffer>> try_create_receive_buffer();
     void drop_receive_buffer();
+    bool has_unread_data() const { return m_receive_buffer && !m_receive_buffer->is_empty(); }
 
     size_t available_space_in_receive_buffer() const { return m_receive_buffer ? m_receive_buffer->space_for_writing() : 0; }
 

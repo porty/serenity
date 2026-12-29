@@ -223,3 +223,28 @@ TEST_CASE(nonblocking_tcp_backpressure)
     close(client);
     close(listener);
 }
+
+TEST_CASE(reply_after_peer_shutdown)
+{
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    VERIFY(listen(listener, 1) == 0);
+    socklen_t size = sizeof(address);
+    VERIFY(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(connect(client, reinterpret_cast<sockaddr*>(&address), size) == 0);
+    int server = accept(listener, nullptr, nullptr);
+    VERIFY(server >= 0);
+    VERIFY(shutdown(client, SHUT_WR) == 0);
+    char byte = 0;
+    EXPECT_EQ(read(server, &byte, 1), 0);
+    EXPECT_EQ(write(server, "x", 1), 1);
+    EXPECT_EQ(shutdown(server, SHUT_WR), 0);
+    EXPECT_EQ(read(client, &byte, 1), 1);
+    EXPECT_EQ(byte, 'x');
+    EXPECT_EQ(read(client, &byte, 1), 0);
+    close(server);
+    close(client);
+    close(listener);
+}
