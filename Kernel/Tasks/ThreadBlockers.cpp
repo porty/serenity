@@ -147,17 +147,22 @@ bool Thread::DeprecatedWaitQueueBlocker::unblock()
 }
 
 Thread::FutexBlocker::FutexBlocker(FutexQueue& futex_queue, u32 bitset)
-    : m_futex_queue(futex_queue)
+    : m_pending_wait_queue(&futex_queue)
     , m_bitset(bitset)
 {
 }
 
 bool Thread::FutexBlocker::setup_blocker()
 {
-    return add_to_blocker_set(m_futex_queue);
+    return add_to_blocker_set(*exchange(m_pending_wait_queue, nullptr));
 }
 
-Thread::FutexBlocker::~FutexBlocker() = default;
+Thread::FutexBlocker::~FutexBlocker()
+{
+    // A pending signal can make block_impl return before setup_blocker.
+    if (m_pending_wait_queue)
+        m_pending_wait_queue->cancel_imminent_wait();
+}
 
 void Thread::FutexBlocker::finish_requeue(FutexQueue& futex_queue)
 {

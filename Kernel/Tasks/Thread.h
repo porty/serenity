@@ -483,7 +483,7 @@ public:
         bool unblock(bool force = false);
 
     protected:
-        FutexQueue& m_futex_queue;
+        FutexQueue* m_pending_wait_queue;
         u32 m_bitset { 0 };
         InterruptsState m_previous_interrupts_state { InterruptsState::Disabled };
         bool m_did_unblock { false };
