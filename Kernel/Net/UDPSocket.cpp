@@ -57,7 +57,8 @@ UDPSocket::UDPSocket(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer)
 UDPSocket::~UDPSocket()
 {
     sockets_by_port().with_exclusive([&](auto& table) {
-        table.remove(local_port());
+        if (table.get(local_port()).value_or(nullptr) == this)
+            table.remove(local_port());
     });
 }
 
@@ -110,6 +111,13 @@ ErrorOr<size_t> UDPSocket::protocol_send(UserOrKernelBuffer const& data, size_t 
 
 ErrorOr<void> UDPSocket::protocol_connect(OpenFileDescription&)
 {
+    if (!has_specific_local_address()) {
+        auto adapter = bound_interface().with([](auto& device) -> RefPtr<NetworkAdapter> { return device; });
+        auto route = route_to(peer_address(), local_address(), adapter, m_broadcast_allowed ? AllowBroadcast::Yes : AllowBroadcast::No);
+        if (route.is_zero())
+            return set_so_error(EHOSTUNREACH);
+        set_local_address(route.adapter->ipv4_address());
+    }
     TRY(ensure_bound());
     set_role(Role::Connected);
     set_connected(true);

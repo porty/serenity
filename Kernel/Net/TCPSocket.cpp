@@ -45,7 +45,9 @@ bool TCPSocket::unref() const
     bool did_hit_zero = sockets_by_tuple().with_exclusive([&](auto& table) {
         if (deref_base())
             return false;
-        table.remove(tuple());
+        // A failed bind can have the same tuple as a live listener.
+        if (m_registered_socket_tuple.has_value() && table.get(*m_registered_socket_tuple).value_or(nullptr) == this)
+            table.remove(*m_registered_socket_tuple);
         const_cast<TCPSocket&>(*this).revoke_weak_ptrs();
         return true;
     });

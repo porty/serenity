@@ -82,3 +82,32 @@ TEST_CASE(udp_packets_with_invalid_length_are_dropped)
     EXPECT_EQ(close(raw_fd), 0);
     EXPECT_EQ(close(server_fd), 0);
 }
+
+TEST_CASE(failed_bind_preserves_active_port)
+{
+    for (int type : { SOCK_STREAM, SOCK_DGRAM }) {
+        sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+        int owner = socket(AF_INET, type, 0);
+        VERIFY(bind(owner, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+        socklen_t size = sizeof(address);
+        VERIFY(getsockname(owner, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+        for (int i = 0; i < 2; ++i) {
+            int other = socket(AF_INET, type, 0);
+            EXPECT_EQ(bind(other, reinterpret_cast<sockaddr*>(&address), sizeof(address)), -1);
+            EXPECT_EQ(errno, EADDRINUSE);
+            close(other);
+        }
+        close(owner);
+    }
+}
+
+TEST_CASE(udp_connect_selects_local_address)
+{
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    int client = socket(AF_INET, SOCK_DGRAM, 0);
+    VERIFY(connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    socklen_t size = sizeof(address);
+    VERIFY(getsockname(client, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    EXPECT_EQ(address.sin_addr.s_addr, htonl(INADDR_LOOPBACK));
+    close(client);
+}
