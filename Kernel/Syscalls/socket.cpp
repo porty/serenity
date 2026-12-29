@@ -177,7 +177,10 @@ ErrorOr<FlatPtr> Process::sys$shutdown(int sockfd, int how)
         return ENOTSOCK;
     auto& socket = *description->socket();
     REQUIRE_PROMISE_FOR_SOCKET_DOMAIN(socket.domain());
-    TRY(socket.shutdown(how));
+    if (socket.is_local())
+        TRY(static_cast<LocalSocket&>(socket).shutdown_endpoint(*description, how));
+    else
+        TRY(socket.shutdown(how));
     return 0;
 }
 

@@ -276,11 +276,27 @@ void LocalSocket::detach(OpenFileDescription& description)
     evaluate_block_conditions();
 }
 
+ErrorOr<void> LocalSocket::shutdown_endpoint(OpenFileDescription const& description, int how)
+{
+    auto side = role(description);
+    if (side != Role::Accepted && side != Role::Connected)
+        return ENOTCONN;
+    auto& endpoint = side == Role::Connected ? m_client : m_server;
+    if (how == SHUT_RD || how == SHUT_RDWR)
+        endpoint.read_closed.store(true);
+    if (how == SHUT_WR || how == SHUT_RDWR)
+        endpoint.write_closed.store(true);
+    evaluate_block_conditions();
+    return {};
+}
+
 bool LocalSocket::can_read(OpenFileDescription const& description, u64) const
 {
     auto role = this->role(description);
     if (role == Role::Listener)
         return can_accept();
+    if (endpoint(description).read_closed.load() || peer_endpoint(description).write_closed.load())
+        return true;
     if (role == Role::Accepted)
         return !has_attached_peer(description) || !m_for_server->is_empty();
     if (role == Role::Connected)
@@ -300,6 +316,8 @@ bool LocalSocket::has_attached_peer(OpenFileDescription const& description) cons
 
 bool LocalSocket::can_write(OpenFileDescription const& description, u64) const
 {
+    if (endpoint(description).write_closed.load() || peer_endpoint(description).read_closed.load())
+        return true;
     auto role = this->role(description);
     if (role == Role::Accepted)
         return !has_attached_peer(description) || m_for_client->space_for_writing();
@@ -310,7 +328,7 @@ bool LocalSocket::can_write(OpenFileDescription const& description, u64) const
 
 ErrorOr<size_t> LocalSocket::sendto(OpenFileDescription& description, UserOrKernelBuffer const& data, size_t data_size, int, Userspace<sockaddr const*>, socklen_t)
 {
-    if (!has_attached_peer(description))
+    if (endpoint(description).write_closed.load() || peer_endpoint(description).read_closed.load() || !has_attached_peer(description))
         return set_so_error(EPIPE);
     auto* socket_buffer = send_buffer_for(description);
     if (!socket_buffer)
@@ -346,20 +364,20 @@ ErrorOr<size_t> LocalSocket::recvfrom(OpenFileDescription& description, UserOrKe
     auto* socket_buffer = receive_buffer_for(description);
     if (!socket_buffer)
         return set_so_error(EINVAL);
-    if (!blocking) {
-        if (socket_buffer->is_empty()) {
-            if (!has_attached_peer(description))
-                return 0;
-            return set_so_error(EAGAIN);
-        }
-    } else if (!can_read(description, 0)) {
+    if (!can_read(description, 0)) {
+        if (!blocking)
+            return EAGAIN;
         auto unblock_flags = Thread::OpenFileDescriptionBlocker::BlockFlags::None;
         if (Thread::current()->block<Thread::ReadBlocker>({}, description, unblock_flags).was_interrupted())
             return set_so_error(EINTR);
     }
-    if (!has_attached_peer(description) && socket_buffer->is_empty())
+    if (endpoint(description).read_closed.load())
         return 0;
-    VERIFY(!socket_buffer->is_empty());
+    if (socket_buffer->is_empty()) {
+        if (!has_attached_peer(description) || peer_endpoint(description).write_closed.load())
+            return 0;
+        return EAGAIN;
+    }
     auto nread_or_error = socket_buffer->read(buffer, buffer_size);
     if (!nread_or_error.is_error() && nread_or_error.value() > 0)
         Thread::current()->did_unix_socket_read(nread_or_error.value());

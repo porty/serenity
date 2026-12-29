@@ -54,3 +54,22 @@ TEST_CASE(descriptor_status_flags)
     EXPECT_EQ(fcntl(fd, F_GETFL), O_RDWR | O_NONBLOCK);
     close(fd);
 }
+
+TEST_CASE(shutdown_preserves_reverse_direction)
+{
+    int fds[2];
+    VERIFY(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0);
+    VERIFY(write(fds[0], "a", 1) == 1);
+    VERIFY(shutdown(fds[0], SHUT_WR) == 0);
+    char byte = 0;
+    EXPECT_EQ(read(fds[1], &byte, 1), 1);
+    EXPECT_EQ(byte, 'a');
+    EXPECT_EQ(read(fds[1], &byte, 1), 0);
+    EXPECT_EQ(write(fds[1], "b", 1), 1);
+    EXPECT_EQ(read(fds[0], &byte, 1), 1);
+    EXPECT_EQ(byte, 'b');
+    EXPECT_EQ(shutdown(fds[0], SHUT_RD), 0);
+    EXPECT_EQ(read(fds[0], &byte, 1), 0);
+    close(fds[0]);
+    close(fds[1]);
+}

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <AK/IntrusiveList.h>
 #include <AK/SetOnce.h>
 #include <Kernel/Library/DoubleBuffer.h>
@@ -35,6 +36,7 @@ public:
     static ErrorOr<void> try_for_each(Function<ErrorOr<void>(LocalSocket const&)>);
 
     StringView socket_path() const;
+    ErrorOr<void> shutdown_endpoint(OpenFileDescription const&, int how);
     ErrorOr<NonnullOwnPtr<KString>> pseudo_path(OpenFileDescription const& description) const override;
 
     // ^Socket
@@ -97,6 +99,17 @@ private:
 
     SetOnce m_bound;
     bool m_accept_side_fd_open { false };
+
+    // Both endpoints share a LocalSocket, but shutdown is per endpoint.
+    struct Endpoint {
+        Atomic<bool> read_closed { false };
+        Atomic<bool> write_closed { false };
+    };
+    Endpoint m_client;
+    Endpoint m_server;
+    Endpoint const& endpoint(OpenFileDescription const& description) const { return role(description) == Role::Connected ? m_client : m_server; }
+    Endpoint const& peer_endpoint(OpenFileDescription const& description) const { return role(description) == Role::Connected ? m_server : m_client; }
+
     OwnPtr<KString> m_path;
 
     NonnullOwnPtr<DoubleBuffer> m_for_client;
