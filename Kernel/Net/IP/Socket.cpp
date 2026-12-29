@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <AK/Singleton.h>
 #include <AK/StringBuilder.h>
 #include <AK/StringView.h>
@@ -192,6 +193,18 @@ bool IPv4Socket::can_write(OpenFileDescription const&, u64) const
 ErrorOr<size_t> IPv4Socket::sendto(OpenFileDescription&, UserOrKernelBuffer const& data, size_t data_length, [[maybe_unused]] int flags, Userspace<sockaddr const*> addr, socklen_t addr_length)
 {
     MutexLocker locker(mutex());
+
+    // A destination passed to sendto only applies to that datagram.
+    auto saved_address = m_peer_address;
+    auto saved_port = m_peer_port;
+    ScopeGuard restore_peer = [&] {
+        if (addr && type() == SOCK_DGRAM) {
+            m_peer_address = saved_address;
+            m_peer_port = saved_port;
+        }
+    };
+    if (type() == SOCK_DGRAM && !addr && !is_connected())
+        return EDESTADDRREQ;
 
     if (addr && addr_length != sizeof(sockaddr_in))
         return set_so_error(EINVAL);

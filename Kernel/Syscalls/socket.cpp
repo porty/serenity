@@ -249,7 +249,7 @@ ErrorOr<FlatPtr> Process::sys$sendmsg(int sockfd, Userspace<const struct msghdr*
         }
 
         auto bytes_sent = bytes_sent_or_error.release_value();
-        if (bytes_sent > 0)
+        if (bytes_sent > 0 || iovs[0].iov_len == 0)
             return bytes_sent;
     }
 }

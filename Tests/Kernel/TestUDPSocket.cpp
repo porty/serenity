@@ -111,3 +111,21 @@ TEST_CASE(udp_connect_selects_local_address)
     EXPECT_EQ(address.sin_addr.s_addr, htonl(INADDR_LOOPBACK));
     close(client);
 }
+
+TEST_CASE(sendto_preserves_datagram_boundaries)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    auto* addr = reinterpret_cast<sockaddr*>(&address);
+    VERIFY(bind(fd, addr, sizeof(address)) == 0);
+    socklen_t size = sizeof(address);
+    VERIFY(getsockname(fd, addr, &size) == 0);
+    static char buffer[65536];
+    EXPECT_EQ(sendto(fd, buffer, 0, 0, addr, size), 0);
+    EXPECT_EQ(recv(fd, buffer, 1, 0), 0);
+    EXPECT_EQ(send(fd, buffer, 1, 0), -1);
+    EXPECT_EQ(errno, EDESTADDRREQ);
+    EXPECT_EQ(sendto(fd, buffer, sizeof(buffer), 0, addr, size), -1);
+    EXPECT_EQ(errno, EMSGSIZE);
+    close(fd);
+}
