@@ -65,3 +65,36 @@ TEST_CASE(kill_process_while_joining_a_thread)
         EXPECT_EQ(WTERMSIG(status), SIGKILL);
     }
 }
+
+TEST_CASE(exit_process_while_threads_start_to_block)
+{
+    // A thread that is killed right before it goes to sleep must not sleep forever, as the process would never be gone.
+    alarm(30);
+    for (int i = 0; i < 1000; ++i) {
+        pid_t pid = fork();
+        EXPECT(pid >= 0);
+        if (pid == 0) {
+            static int s_pipe[2];
+            static Atomic<bool> s_go { false };
+            pipe(s_pipe);
+            for (int j = 0; j < 2; ++j) {
+                pthread_t thread;
+                pthread_create(&thread, nullptr, [](void*) -> void* {
+                    while (!s_go)
+                        ;
+                    char c;
+                    read(s_pipe[0], &c, 1);
+                    return nullptr; }, nullptr);
+            }
+            usleep(200);
+            s_go = true;
+            for (int volatile j = 0; j < i % 200 * 10; j = j + 1)
+                ;
+            _exit(0);
+        }
+        int status = 0;
+        EXPECT_EQ(waitpid(pid, &status, 0), pid);
+        EXPECT(WIFEXITED(status));
+    }
+    alarm(0);
+}

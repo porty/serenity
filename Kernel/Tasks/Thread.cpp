@@ -123,6 +123,11 @@ Thread::BlockResult Thread::block_impl(BlockTimeout const& timeout, Blocker& blo
     if (has_unmasked_pending_signals() && !is_handling_page_fault())
         return BlockResult::InterruptedBySignal;
 
+    // set_should_die() only wakes up threads that are blocked already. So if we were killed just before getting here, nobody would
+    // wake us up anymore.
+    if (m_should_die && blocker.can_be_interrupted() && !is_handling_page_fault())
+        return BlockResult::InterruptedByDeath;
+
     SpinlockLocker block_lock(m_block_lock);
     // We need to hold m_block_lock so that nobody can unblock a blocker as soon
     // as it is constructed and registered elsewhere
