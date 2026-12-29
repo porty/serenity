@@ -364,11 +364,11 @@ bool Inode::can_apply_flock(flock const& new_lock, Optional<OpenFileDescription 
 
 ErrorOr<bool> Inode::try_apply_flock(Process const& process, OpenFileDescription const& description, flock const& new_lock)
 {
-    return m_flocks.with([&](auto& flocks) -> ErrorOr<bool> {
+    bool did_manipulate_lock = false;
+    auto result = m_flocks.with([&](auto& flocks) -> ErrorOr<bool> {
         if (!can_apply_flock_impl(new_lock, description, flocks))
             return false;
 
-        bool did_manipulate_lock = false;
         for (size_t i = 0; i < flocks.size(); ++i) {
             auto const& lock = flocks[i];
 
@@ -389,13 +389,15 @@ ErrorOr<bool> Inode::try_apply_flock(Process const& process, OpenFileDescription
         if (new_lock.l_type != F_UNLCK)
             TRY(flocks.try_append(Flock { new_lock.l_start, new_lock.l_len, &description, process.pid().value(), new_lock.l_type }));
 
-        if (did_manipulate_lock)
-            m_flock_blocker_set.unblock_all_blockers_whose_conditions_are_met();
-
         // Judging by the Linux implementation, unlocking a non-existent lock
         // also works.
         return true;
     });
+
+    // The blockers check whether they can take the lock now, so we can't hold m_flocks here.
+    if (did_manipulate_lock)
+        m_flock_blocker_set.unblock_all_blockers_whose_conditions_are_met();
+    return result;
 }
 
 ErrorOr<void> Inode::apply_flock(Process const& process, OpenFileDescription const& description, Userspace<flock const*> input_lock, ShouldBlock should_block)
@@ -444,9 +446,12 @@ ErrorOr<void> Inode::get_flock(OpenFileDescription const& description, Userspace
 
 void Inode::remove_flocks_for_description(OpenFileDescription const& description)
 {
-    m_flocks.with([&](auto& flocks) {
-        flocks.remove_all_matching([&](auto& entry) { return entry.owner == &description; });
+    bool did_remove_lock = m_flocks.with([&](auto& flocks) {
+        return flocks.remove_all_matching([&](auto& entry) { return entry.owner == &description; });
     });
+
+    if (did_remove_lock)
+        m_flock_blocker_set.unblock_all_blockers_whose_conditions_are_met();
 }
 
 bool Inode::has_watchers() const

@@ -41,6 +41,7 @@ set(LIBTEST_BASED_SOURCES
     TestEmptyPrivateInodeVMObject.cpp
     TestEmptySharedInodeVMObject.cpp
     TestExt2FS.cpp
+    TestFileLock.cpp
     TestFileSystemDirentTypes.cpp
     TestInvalidUIDSet.cpp
     TestSFNUtilities.cpp
