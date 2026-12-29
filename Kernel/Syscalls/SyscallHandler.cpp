@@ -137,12 +137,10 @@ NEVER_INLINE void syscall_handler(TrapFrame* trap)
     Processor::enable_interrupts();
 #endif
 
-    if (process.is_dying()) {
-        // It's possible this thread is just about to make a syscall while another is
-        // is killing our process.
-        current_thread->die_if_needed();
-        return;
-    }
+    // It's possible this thread is just about to make a syscall while another is killing our process.
+    // NOTE: The process is marked as dying before its threads are. If we aren't yet, we have to carry on with the syscall and die at
+    //       the end of it. Returning to userspace without executing it would make the program crash.
+    current_thread->die_if_needed();
 
     if (auto* tracer = process.tracer(); tracer && tracer->is_tracing_syscalls()) {
         tracer->set_trace_syscalls(false);
