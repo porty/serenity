@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <sys/socket.h>
 
 static constexpr u16 port = 1337;
@@ -246,5 +247,35 @@ TEST_CASE(reply_after_peer_shutdown)
     EXPECT_EQ(read(client, &byte, 1), 0);
     close(server);
     close(client);
+    close(listener);
+}
+
+TEST_CASE(close_after_shutdown_with_unread_data_releases_peer)
+{
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    VERIFY(listen(listener, 1) == 0);
+    socklen_t size = sizeof(address);
+    VERIFY(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(connect(client, reinterpret_cast<sockaddr*>(&address), size) == 0);
+    int server = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+    VERIFY(server >= 0);
+
+    // Fill the window and wait for everything in flight to be acknowledged,
+    // so that only a reset can wake the server's writer.
+    static char buffer[32768];
+    pollfd pfd { server, POLLOUT, 0 };
+    while (poll(&pfd, 1, 500) == 1)
+        VERIFY(write(server, buffer, sizeof(buffer)) > 0 || errno == EAGAIN);
+    EXPECT_EQ(shutdown(client, SHUT_WR), 0);
+    EXPECT_EQ(close(client), 0);
+
+    EXPECT_EQ(poll(&pfd, 1, 2000), 1);
+    signal(SIGPIPE, SIG_IGN);
+    EXPECT_EQ(write(server, buffer, 1), -1);
+    EXPECT(errno != EAGAIN);
+    close(server);
     close(listener);
 }

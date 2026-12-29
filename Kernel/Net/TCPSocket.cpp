@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/GenericShorthands.h>
 #include <AK/Singleton.h>
 #include <AK/Time.h>
 #include <Kernel/Debug.h>
@@ -650,7 +651,9 @@ ErrorOr<void> TCPSocket::close()
     MutexLocker locker(mutex());
     // Closing with unread data abandons the stream. A FIN advertising
     // a zero window would leave the peer blocked indefinitely.
-    if ((state() == State::Established || state() == State::CloseWait) && has_unread_data()) {
+    // The peer may still be sending if we only shut down our write side.
+    bool can_reset = first_is_one_of(state(), State::Established, State::CloseWait, State::FinWait1, State::FinWait2);
+    if (can_reset && has_unread_data()) {
         (void)send_tcp_packet(TCPFlags::RST | TCPFlags::ACK);
         set_state(State::Closed);
         return {};
