@@ -165,9 +165,12 @@ public:
     void uncommit_physical_pages(Badge<CommittedPhysicalPageSet>, size_t page_count);
 
     NonnullRefPtr<PhysicalRAMPage> allocate_committed_physical_page(Badge<CommittedPhysicalPageSet>, ShouldZeroFill = ShouldZeroFill::Yes);
-    ErrorOr<NonnullRefPtr<PhysicalRAMPage>> allocate_physical_page(ShouldZeroFill = ShouldZeroFill::Yes, bool* did_purge = nullptr, MemoryType memory_type_for_zero_fill = MemoryType::Normal);
+    ErrorOr<NonnullRefPtr<PhysicalRAMPage>> allocate_physical_page(ShouldZeroFill = ShouldZeroFill::Yes, MemoryType memory_type_for_zero_fill = MemoryType::Normal);
     ErrorOr<Vector<NonnullRefPtr<PhysicalRAMPage>>> allocate_contiguous_physical_pages(size_t size, MemoryType memory_type_for_zero_fill);
     void deallocate_physical_page(PhysicalAddress);
+
+    // Tries to reclaim memory if there isn't enough for this many page tables. Call this before locking the page directory.
+    void prepare_for_allocating_page_tables(size_t count);
 
     ErrorOr<NonnullOwnPtr<Region>> allocate_contiguous_kernel_region(size_t, StringView name, Region::Access access, MemoryType = MemoryType::Normal);
     ErrorOr<NonnullOwnPtr<Region>> allocate_dma_buffer_page(StringView name, Region::Access access, RefPtr<PhysicalRAMPage>& dma_buffer_page, MemoryType = MemoryType::NonCacheable);
@@ -239,6 +242,10 @@ private:
 
         SystemMemoryInfo system_memory_info;
 
+        // The number of committed pages that are set aside for page tables. We allocate those with the page directory locked,
+        // so we can't reclaim any memory for them at that point.
+        PhysicalSize page_table_reserve { 0 };
+
         Vector<NonnullOwnPtr<PhysicalRegion>> physical_regions;
         OwnPtr<PhysicalRegion> physical_pages_region;
 
@@ -266,7 +273,13 @@ private:
     static void flush_tlb_local(VirtualAddress, size_t page_count = 1);
     static void flush_tlb(PageDirectory const*, VirtualAddress, size_t page_count = 1);
 
+    static constexpr PhysicalSize page_table_reserve_target = 64;
+
     RefPtr<PhysicalRAMPage> find_free_physical_page(bool, GlobalData&);
+    RefPtr<PhysicalRAMPage> allocate_page_table();
+
+    template<typename Callback>
+    bool reclaim_memory(Callback have_enough_memory);
 
     ALWAYS_INLINE u8* quickmap_page(PhysicalRAMPage& page, MemoryType memory_type = Memory::MemoryType::Normal)
     {

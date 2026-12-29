@@ -397,6 +397,8 @@ ErrorOr<void> Region::map(PageDirectory& page_directory, ShouldFlushTLB should_f
     // or in the always mapped kernel address space.
     VERIFY(&page_directory == Memory::PageDirectory::find_current() || &page_directory == &MM.kernel_page_directory());
 
+    MM.prepare_for_allocating_page_tables(page_count() / 512 + 2);
+
     // NOTE: The !Processor::current().has_self_snooping() check assumes that either all or none of
     //       the processors in an SMP system support self-snooping, since a context switch can happen
     //       after that check.
