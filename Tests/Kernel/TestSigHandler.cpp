@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -77,6 +78,73 @@ TEST_CASE(handlers_after_exec)
         EXPECT(WIFEXITED(exit_status));
         EXPECT_EQ(WEXITSTATUS(exit_status), 0);
     }
+}
+
+static bool volatile s_stop_sending_signals = false;
+static u32 volatile* s_other_signals_handled = nullptr;
+
+TEST_CASE(signals_are_not_lost_when_returning_from_a_handler)
+{
+    s_other_signals_handled = static_cast<u32*>(mmap(nullptr, sizeof(u32), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    VERIFY(s_other_signals_handled != MAP_FAILED);
+
+    // The handler always leaves another SIGUSR1 pending, so we spend all of our time entering and leaving it.
+    // The first kill() below only returns after the time is up, unless one of these signals gets lost.
+    signal(SIGUSR1, [](int) {
+        if (!s_stop_sending_signals)
+            kill(getpid(), SIGUSR1);
+    });
+    // Block SIGUSR1 in the SIGUSR2 handler, as it would never get to run otherwise.
+    struct sigaction other_action = {};
+    other_action.sa_handler = [](int) { *s_other_signals_handled = *s_other_signals_handled + 1; };
+    sigaddset(&other_action.sa_mask, SIGUSR1);
+    sigaction(SIGUSR2, &other_action, nullptr);
+    signal(SIGALRM, [](int) { s_stop_sending_signals = true; });
+
+    // SIGUSR2 is not blocked by the SIGUSR1 handler, so it can arrive at any point while returning from it.
+    pid_t parent = getpid();
+    pid_t child = fork();
+    VERIFY(child != -1);
+    if (child == 0) {
+        for (;;) {
+            u32 handled_before = *s_other_signals_handled;
+            if (kill(parent, SIGUSR2) != 0)
+                _exit(0);
+            for (size_t i = 0; *s_other_signals_handled == handled_before; ++i) {
+                if (i == 2000)
+                    _exit(1);
+                usleep(1000);
+            }
+        }
+    }
+    pid_t busy_child = fork();
+    VERIFY(busy_child != -1);
+    if (busy_child == 0) {
+        // Cause context switches at arbitrary points.
+        for (;;)
+            AK::taint_for_optimizer(parent);
+    }
+
+    alarm(10);
+    kill(parent, SIGUSR1);
+    EXPECT(s_stop_sending_signals);
+
+    sigset_t mask;
+    EXPECT_EQ(sigprocmask(SIG_SETMASK, nullptr, &mask), 0);
+    EXPECT(!sigismember(&mask, SIGUSR1));
+    EXPECT(!sigismember(&mask, SIGUSR2));
+
+    // If the child already exited by itself, it noticed a lost SIGUSR2.
+    int status = 0;
+    EXPECT_EQ(waitpid(child, &status, WNOHANG), 0);
+    EXPECT(*s_other_signals_handled > 0);
+
+    alarm(0);
+    EXPECT_EQ(kill(child, SIGKILL), 0);
+    EXPECT_EQ(kill(busy_child, SIGKILL), 0);
+    while (waitpid(-1, nullptr, 0) > 0) { }
+    signal(SIGUSR1, SIG_DFL);
+    signal(SIGUSR2, SIG_DFL);
 }
 
 #if ARCH(X86_64)
@@ -163,5 +231,32 @@ TEST_CASE(invalid_fpu_state_does_not_crash_the_kernel)
     }
     int status = 0;
     EXPECT_EQ(waitpid(pid, &status, 0), pid);
+}
+
+static NEVER_INLINE void return_with_truncated_stack(int)
+{
+    // Return to the signal trampoline with a stack that ends before the state that sigreturn wants to restore.
+    auto* stack = static_cast<u8*>(mmap(nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0));
+    VERIFY(stack != MAP_FAILED);
+    asm volatile(
+        "movq %0, %%rsp\n"
+        "jmp *%1\n" ::"r"(stack + PAGE_SIZE - 16), "r"(__builtin_return_address(0)));
+    __builtin_unreachable();
+}
+
+TEST_CASE(sigreturn_with_invalid_stack_crashes)
+{
+    pid_t pid = fork();
+    VERIFY(pid != -1);
+    if (pid == 0) {
+        signal(SIGUSR2, return_with_truncated_stack);
+        alarm(5);
+        kill(getpid(), SIGUSR2);
+        _exit(0);
+    }
+    int status = 0;
+    EXPECT_EQ(waitpid(pid, &status, 0), pid);
+    EXPECT(WIFSIGNALED(status));
+    EXPECT_EQ(WTERMSIG(status), SIGSEGV);
 }
 #endif

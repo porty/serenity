@@ -479,8 +479,12 @@ void signal_trampoline_dummy()
         "call rcx\n"
         // Current stack state is just saved_rax, ucontext, signal_info, fpu_state.
         // syscall SC_sigreturn
+        // This only returns here if another signal was dispatched before the kernel started restoring our state.
+        // In that case we end up here after its handler is done, and have to try again.
+        ".Lsignal_trampoline_sigreturn:\n"
         "mov rax, %P0\n"
         "syscall\n"
+        "jmp .Lsignal_trampoline_sigreturn\n"
         ".globl asm_signal_trampoline_end\n"
         "asm_signal_trampoline_end:\n"
         ".att_syntax"
@@ -508,10 +512,12 @@ void signal_trampoline_dummy()
         "blr x3\n"
 
         // Call sys$sigreturn.
+        // This only returns here if another signal was dispatched before the kernel started restoring our state.
+        // In that case we end up here after its handler is done, and have to try again.
+        ".Lsignal_trampoline_sigreturn:\n"
         "mov x8, %[sigreturn_syscall_number]\n"
         "svc #0\n"
-        // We should never return, so trap if we do return.
-        "brk #0\n"
+        "b .Lsignal_trampoline_sigreturn\n"
         "\n"
         ".global asm_signal_trampoline_end\n"
         "asm_signal_trampoline_end: \n" ::[sigreturn_syscall_number] "i"(Syscall::SC_sigreturn),
@@ -539,10 +545,12 @@ void signal_trampoline_dummy()
         "jalr t0\n"
 
         // Call sys$sigreturn.
+        // This only returns here if another signal was dispatched before the kernel started restoring our state.
+        // In that case we end up here after its handler is done, and have to try again.
+        ".Lsignal_trampoline_sigreturn:\n"
         "li a7, %[sigreturn_syscall_number]\n"
         "ecall\n"
-        // We should never return, so trap if we do return.
-        "unimp\n"
+        "j .Lsignal_trampoline_sigreturn\n"
 
         "\n"
         ".global asm_signal_trampoline_end\n"

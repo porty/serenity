@@ -7,6 +7,7 @@
 
 #include <Kernel/Interrupts/InterruptDisabler.h>
 #include <Kernel/Tasks/Process.h>
+#include <Kernel/Tasks/Scheduler.h>
 
 namespace Kernel {
 
@@ -95,48 +96,81 @@ ErrorOr<FlatPtr> Process::sys$sigreturn(RegisterState& registers)
     VERIFY_NO_PROCESS_BIG_LOCK(this);
     TRY(require_promise(Pledge::stdio));
 
-    // Here, we restore the state pushed by dispatch signal and asm_signal_trampoline.
-    auto stack_ptr = registers.userspace_sp();
+    auto* current_thread = Thread::current();
 
+    // Dispatching a signal modifies the same registers that we are about to restore, and can happen on any context switch.
+    // Block all signals until we are done, as we would overwrite the state set up for the signal handler otherwise.
+    {
+        SpinlockLocker lock(g_scheduler_lock);
+        if (registers.ip() == signal_trampoline().get()) {
+            // This already happened before we got here. Let that signal handler run first.
+            // Once it is done, it returns to the signal trampoline, which then calls us again.
+            return 0;
+        }
+        current_thread->set_signal_mask_while_locked(~0u);
+    }
+
+    // Here, we restore the state pushed by dispatch signal and asm_signal_trampoline.
     // Stack state (created by the signal trampoline):
     // saved_return_value, ucontext, signal_info, fpu_state?.
+    struct SavedState {
+        // FIXME: The stack alignment is off by 8 bytes here, figure this out and remove this excessively aligned object.
+        alignas(alignof(FPUState) * 2) FPUState fpu_state {};
+        __ucontext ucontext {};
+        FlatPtr return_value { 0 };
+    } saved_state;
 
-    // The FPU state is at the top here, pop it off and restore it.
-    // FIXME: The stack alignment is off by 8 bytes here, figure this out and remove this excessively aligned object.
-    alignas(alignof(FPUState) * 2) FPUState data {};
-    TRY(copy_from_user(&data, bit_cast<FPUState const*>(stack_ptr)));
-#if ARCH(X86_64)
-    sanitize_fpu_state(data);
-#endif
-    {
-        // A context switch in between would overwrite the restored state with the current register contents.
-        InterruptDisabler disabler;
-        Thread::current()->fpu_state() = data;
-        Processor::load_fpu_state(Thread::current()->fpu_state());
+    auto read_saved_state = [&]() -> ErrorOr<void> {
+        auto stack_ptr = registers.userspace_sp();
+
+        // The FPU state is at the top here.
+        TRY(copy_from_user(&saved_state.fpu_state, bit_cast<FPUState const*>(stack_ptr)));
+        stack_ptr += sizeof(FPUState);
+
+        stack_ptr += sizeof(siginfo); // We don't need this here.
+
+        saved_state.ucontext = TRY(copy_typed_from_user<__ucontext>(stack_ptr));
+        stack_ptr += sizeof(__ucontext);
+
+        saved_state.return_value = TRY(copy_typed_from_user<FlatPtr>(stack_ptr));
+        return {};
+    };
+
+    if (read_saved_state().is_error()) {
+        // There is nothing sensible to return to.
+        dbgln("Invalid stack pointer in sigreturn: {:p}", registers.userspace_sp());
+        crash(SIGSEGV, registers);
     }
-    stack_ptr += sizeof(FPUState);
-
-    stack_ptr += sizeof(siginfo); // We don't need this here.
-
-    auto ucontext = TRY(copy_typed_from_user<__ucontext>(stack_ptr));
-    stack_ptr += sizeof(__ucontext);
-
-    auto saved_return_value = TRY(copy_typed_from_user<FlatPtr>(stack_ptr));
-
-    Thread::current()->update_signal_mask(ucontext.uc_sigmask);
-    Thread::current()->m_currently_handled_signal = 0;
-#if ARCH(X86_64)
-    auto sp = registers.rsp;
-#endif
-
-    copy_ptrace_registers_into_kernel_registers(registers, static_cast<PtraceRegisters const&>(ucontext.uc_mcontext));
 
 #if ARCH(X86_64)
-    registers.set_userspace_sp(registers.rsp);
-    registers.rsp = sp;
+    sanitize_fpu_state(saved_state.fpu_state);
 #endif
 
-    return saved_return_value;
+    {
+        // Holding this lock prevents context switches, which could dispatch another signal as soon as we restore the signal mask,
+        // and would overwrite the restored FPU state with the current register contents.
+        SpinlockLocker lock(g_scheduler_lock);
+
+        current_thread->fpu_state() = saved_state.fpu_state;
+        Processor::load_fpu_state(current_thread->fpu_state());
+
+#if ARCH(X86_64)
+        auto sp = registers.rsp;
+#endif
+
+        copy_ptrace_registers_into_kernel_registers(registers, static_cast<PtraceRegisters const&>(saved_state.ucontext.uc_mcontext));
+
+#if ARCH(X86_64)
+        registers.set_userspace_sp(registers.rsp);
+        registers.rsp = sp;
+#endif
+
+        current_thread->m_currently_handled_signal = 0;
+        current_thread->set_signal_mask_while_locked(saved_state.ucontext.uc_sigmask);
+    }
+    current_thread->hand_over_process_signals_we_can_not_receive();
+
+    return saved_state.return_value;
 }
 
 ErrorOr<Memory::VirtualRange> Process::remap_range_as_stack(FlatPtr address, size_t size)
