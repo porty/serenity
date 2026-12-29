@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <Kernel/Arch/SafeMem.h>
 #include <Kernel/Arch/SmapDisabler.h>
 #include <Kernel/Debug.h>
@@ -190,17 +191,30 @@ size_t AnonymousVMObject::purge()
 
     size_t total_pages_purged = 0;
 
+    // Other processors can use a page until it's unmapped and their TLBs are flushed, so we have to keep it alive until then.
+    Array<RefPtr<PhysicalRAMPage>, 256> purged_pages;
+    size_t purged_page_count = 0;
+    auto unmap_purged_pages = [&] {
+        remap_regions_locked();
+        for (auto& page : purged_pages)
+            page = nullptr;
+        purged_page_count = 0;
+    };
+
     for (auto& page : m_physical_pages) {
         VERIFY(page);
         if (page->is_shared_zero_page())
             continue;
+        if (purged_page_count == purged_pages.size())
+            unmap_purged_pages();
+        purged_pages[purged_page_count++] = move(page);
         page = MM.shared_zero_page();
         ++total_pages_purged;
     }
 
     m_was_purged = true;
 
-    remap_regions_locked();
+    unmap_purged_pages();
 
     return total_pages_purged;
 }
@@ -318,7 +332,7 @@ size_t AnonymousVMObject::cow_pages() const
     return m_cow_map.count_slow(true);
 }
 
-PageFaultResponse AnonymousVMObject::handle_cow_fault(size_t page_index, VirtualAddress vaddr)
+PageFaultResponse AnonymousVMObject::handle_cow_fault(size_t page_index, VirtualAddress vaddr, RefPtr<PhysicalRAMPage>& replaced_page)
 {
     VERIFY(m_lock.is_locked());
 
@@ -378,6 +392,7 @@ PageFaultResponse AnonymousVMObject::handle_cow_fault(size_t page_index, Virtual
         }
         MM.unquickmap_page();
     }
+    replaced_page = move(page_slot);
     page_slot = move(page);
     MUST(set_should_cow(page_index, false)); // If we received a COW fault, we already have a cow map allocated, so this is infallible
     return PageFaultResponse::Continue;

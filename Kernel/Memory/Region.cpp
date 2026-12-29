@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/StringView.h>
 #include <Kernel/Arch/PageDirectory.h>
 #include <Kernel/Arch/PageFault.h>
@@ -322,13 +323,32 @@ void Region::unmap_with_locks_held(ShouldFlushTLB should_flush_tlb, SpinlockLock
 {
     if (!m_page_directory)
         return;
+    // Other processors can still walk a page table after it has been removed from the page directory, since they may have cached
+    // the page directory entry. So we can only release the page tables once the TLBs are flushed.
+    Array<RefPtr<PhysicalRAMPage>, 32> released_page_tables;
+    size_t released_page_table_count = 0;
+    size_t first_unflushed_page = 0;
+    auto flush_and_release_page_tables = [&](size_t end_page) {
+        if (should_flush_tlb == ShouldFlushTLB::Yes)
+            MemoryManager::flush_tlb(m_page_directory, vaddr_from_page_index(first_unflushed_page), end_page - first_unflushed_page);
+        for (auto& page_table : released_page_tables)
+            page_table = nullptr;
+        released_page_table_count = 0;
+        first_unflushed_page = end_page;
+    };
+
     size_t count = page_count();
     for (size_t i = 0; i < count; ++i) {
         auto vaddr = vaddr_from_page_index(i);
-        MM.release_pte(*m_page_directory, vaddr, i == count - 1 ? MemoryManager::IsLastPTERelease::Yes : MemoryManager::IsLastPTERelease::No);
+        auto page_table = MM.release_pte(*m_page_directory, vaddr, i == count - 1 ? MemoryManager::IsLastPTERelease::Yes : MemoryManager::IsLastPTERelease::No);
+        if (!page_table)
+            continue;
+        released_page_tables[released_page_table_count++] = move(page_table);
+        if (released_page_table_count == released_page_tables.size())
+            flush_and_release_page_tables(i + 1);
     }
-    if (should_flush_tlb == ShouldFlushTLB::Yes)
-        MemoryManager::flush_tlb(m_page_directory, vaddr(), page_count());
+    if (first_unflushed_page < count)
+        flush_and_release_page_tables(count);
     m_page_directory = nullptr;
 }
 
@@ -651,7 +671,9 @@ PageFaultResponse Region::handle_cow_fault(size_t page_index_in_region)
 
     SpinlockLocker vmobject_locker(vmobject().m_lock);
 
-    auto response = reinterpret_cast<AnonymousVMObject&>(vmobject()).handle_cow_fault(page_index_in_vmobject, vaddr().offset(page_index_in_region * PAGE_SIZE));
+    // The process we shared the page with can drop it at any time, so keep it alive until no other processor can use it through this region.
+    RefPtr<PhysicalRAMPage> replaced_page;
+    auto response = reinterpret_cast<AnonymousVMObject&>(vmobject()).handle_cow_fault(page_index_in_vmobject, vaddr().offset(page_index_in_region * PAGE_SIZE), replaced_page);
     if (!remap_vmobject_page(page_index_in_vmobject, *vmobject().physical_pages()[page_index_in_vmobject]))
         return PageFaultResponse::OutOfMemory;
     return response;

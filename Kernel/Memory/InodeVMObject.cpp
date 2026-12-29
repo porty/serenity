@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <Kernel/FileSystem/Inode.h>
 #include <Kernel/Memory/InodeVMObject.h>
 
@@ -71,15 +72,28 @@ int InodeVMObject::try_release_clean_pages(int page_amount)
     if (m_writeback_in_progress)
         return 0;
 
+    // Other processors can use a page until it's unmapped and their TLBs are flushed, so we have to keep it alive until then.
     int count = 0;
+    Array<RefPtr<PhysicalRAMPage>, 256> released_pages;
+    size_t released_page_count = 0;
+    auto unmap_released_pages = [&] {
+        if (released_page_count == 0)
+            return;
+        remap_regions_locked();
+        for (auto& page : released_pages)
+            page = nullptr;
+        released_page_count = 0;
+    };
+
     for (size_t i = 0; i < page_count() && count < page_amount; ++i) {
         if (!m_dirty_pages.get(i) && m_physical_pages[i]) {
-            m_physical_pages[i] = nullptr;
+            if (released_page_count == released_pages.size())
+                unmap_released_pages();
+            released_pages[released_page_count++] = move(m_physical_pages[i]);
             ++count;
         }
     }
-    if (count)
-        remap_regions_locked();
+    unmap_released_pages();
     return count;
 }
 

@@ -284,7 +284,8 @@ private:
         Yes,
         No
     };
-    void release_pte(PageDirectory&, VirtualAddress, IsLastPTERelease);
+    // Returns the page table if it became unused. The caller has to keep it alive until the TLBs are flushed.
+    [[nodiscard]] RefPtr<PhysicalRAMPage> release_pte(PageDirectory&, VirtualAddress, IsLastPTERelease);
 
     // NOTE: These are outside of GlobalData as they are only assigned on startup,
     //       and then never change. Atomic ref-counting covers that case without

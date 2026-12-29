@@ -26,7 +26,7 @@ public:
     virtual ErrorOr<NonnullLockRefPtr<VMObject>> try_clone() override;
 
     [[nodiscard]] NonnullRefPtr<PhysicalRAMPage> allocate_committed_page(Badge<Region>);
-    PageFaultResponse handle_cow_fault(size_t, VirtualAddress);
+    PageFaultResponse handle_cow_fault(size_t page_index, VirtualAddress, RefPtr<PhysicalRAMPage>& replaced_page);
     size_t cow_pages() const;
     bool should_cow(size_t page_index, bool) const;
     ErrorOr<void> set_should_cow(size_t page_index, bool);

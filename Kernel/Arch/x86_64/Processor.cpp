@@ -807,7 +807,17 @@ void ProcessorBase::flush_entire_tlb_local()
 
 void ProcessorBase::flush_tlb(Memory::PageDirectory const* page_directory, VirtualAddress vaddr, size_t page_count)
 {
-    if (s_smp_enabled && (!Memory::is_user_address(vaddr) || Process::current().thread_count() > 1))
+    // A mapping can only be flushed locally if no other processor can be using it. That's the case for the user mappings of the
+    // current process if it is single-threaded. Note that we can also get here for the page directory of another process,
+    // e.g. when changing the pages of a shared VMObject.
+    auto may_be_used_by_other_processors = [&] {
+        if (!Memory::is_user_address(vaddr))
+            return true;
+        auto& current_process = Process::current();
+        return page_directory->process() != &current_process || current_process.thread_count() > 1;
+    };
+
+    if (s_smp_enabled && may_be_used_by_other_processors())
         Processor::smp_broadcast_flush_tlb(page_directory, vaddr, page_count);
     else
         flush_tlb_local(vaddr, page_count);

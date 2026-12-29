@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/Assertions.h>
 #include <AK/MemoryStream.h>
 #include <AK/QuickSort.h>
@@ -141,11 +142,16 @@ UNMAP_AFTER_INIT void MemoryManager::unmap_prekernel()
         auto start = g_boot_info.boot_method_specific.multiboot1.start_of_prekernel_image.page_base().get();
         auto end = g_boot_info.boot_method_specific.multiboot1.end_of_prekernel_image.page_base().get();
 
-        for (auto i = start; i <= end; i += PAGE_SIZE)
-            release_pte(kernel_page_directory(), VirtualAddress(i), i == end ? IsLastPTERelease::Yes : IsLastPTERelease::No);
+        // NOTE: The prekernel image is small enough to not need more than two page tables.
+        Array<RefPtr<PhysicalRAMPage>, 2> released_page_tables;
+        size_t released_page_table_count = 0;
+        for (auto i = start; i <= end; i += PAGE_SIZE) {
+            if (auto page_table = release_pte(kernel_page_directory(), VirtualAddress(i), i == end ? IsLastPTERelease::Yes : IsLastPTERelease::No))
+                released_page_tables[released_page_table_count++] = move(page_table);
+        }
         flush_tlb(&kernel_page_directory(), VirtualAddress(start), (end - start) / PAGE_SIZE);
     } else if (g_boot_info.boot_method == BootMethod::EFI) {
-        release_pte(kernel_page_directory(), g_boot_info.boot_method_specific.efi.bootstrap_page_vaddr, IsLastPTERelease::Yes);
+        auto released_page_table = release_pte(kernel_page_directory(), g_boot_info.boot_method_specific.efi.bootstrap_page_vaddr, IsLastPTERelease::Yes);
         flush_tlb(&kernel_page_directory(), g_boot_info.boot_method_specific.efi.bootstrap_page_vaddr);
     }
 }
@@ -1013,7 +1019,7 @@ PageTableEntry* MemoryManager::ensure_pte(PageDirectory& page_directory, Virtual
     return &quickmap_pt(PhysicalAddress(pde.page_table_base()))[page_table_index];
 }
 
-void MemoryManager::release_pte(PageDirectory& page_directory, VirtualAddress vaddr, IsLastPTERelease is_last_pte_release)
+RefPtr<PhysicalRAMPage> MemoryManager::release_pte(PageDirectory& page_directory, VirtualAddress vaddr, IsLastPTERelease is_last_pte_release)
 {
     VERIFY_INTERRUPTS_DISABLED();
     VERIFY(page_directory.get_lock().is_locked_by_current_processor());
@@ -1039,11 +1045,14 @@ void MemoryManager::release_pte(PageDirectory& page_directory, VirtualAddress va
                 }
             }
             if (all_clear) {
-                get_physical_page_entry(PhysicalAddress { pde.page_table_base() }).allocated.physical_page.unref();
+                // NOTE: This adopts the ref that was leaked in MemoryManager::ensure_pte()
+                auto released_page_table = adopt_ref(get_physical_page_entry(PhysicalAddress { pde.page_table_base() }).allocated.physical_page);
                 pde.clear();
+                return released_page_table;
             }
         }
     }
+    return nullptr;
 }
 
 UNMAP_AFTER_INIT void MemoryManager::initialize(u32 cpu)
