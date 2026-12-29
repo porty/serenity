@@ -469,10 +469,9 @@ void Scheduler::timer_tick()
     if (current_thread->tick())
         return;
 
-    if (!current_thread->is_idle_thread() && !peek_next_runnable_thread()) {
-        // If no other thread is ready to be scheduled we don't need to
-        // switch to the idle thread. Just give the current thread another
-        // time slice and let it run!
+    if (!current_thread->is_idle_thread() && !current_thread->has_unmasked_pending_signals() && !peek_next_runnable_thread()) {
+        // Signal dispatch runs when we switch back to the interrupted thread.
+        // Only skip the switch if there is no signal to dispatch and no work.
         current_thread->set_ticks_left(time_slice_for(*current_thread));
         current_thread->did_schedule();
         dbgln_if(SCHEDULER_DEBUG, "Scheduler[{}]: No other threads ready, give {} another timeslice", Processor::current_id(), *current_thread);
