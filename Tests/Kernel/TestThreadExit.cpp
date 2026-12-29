@@ -9,6 +9,7 @@
 #include <LibTest/TestCase.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -63,6 +64,36 @@ TEST_CASE(kill_process_while_joining_a_thread)
         EXPECT_EQ(waitpid(pid, &status, 0), pid);
         EXPECT(WIFSIGNALED(status));
         EXPECT_EQ(WTERMSIG(status), SIGKILL);
+    }
+}
+
+TEST_CASE(crash_in_multiple_threads)
+{
+    // Only one of them gets to kill the process, but none of them may continue.
+    for (int i = 0; i < 300; ++i) {
+        pid_t pid = fork();
+        EXPECT(pid >= 0);
+        if (pid == 0) {
+            static Atomic<bool> s_go { false };
+            prctl(PR_SET_DUMPABLE, 0, 0, 0);
+            auto crash = [](void*) -> void* {
+                while (!s_go)
+                    ;
+                __builtin_trap();
+            };
+            for (int j = 0; j < 2; ++j) {
+                pthread_t thread;
+                pthread_create(&thread, nullptr, crash, nullptr);
+            }
+            usleep(200);
+            s_go = true;
+            for (;;)
+                pause();
+        }
+        int status = 0;
+        EXPECT_EQ(waitpid(pid, &status, 0), pid);
+        EXPECT(WIFSIGNALED(status));
+        EXPECT_EQ(WTERMSIG(status), SIGILL);
     }
 }
 

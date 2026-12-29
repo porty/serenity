@@ -1047,17 +1047,19 @@ void Process::remove_from_secondary_lists()
 
 void Process::die()
 {
-    auto expected = State::Running;
-    if (!m_state.compare_exchange_strong(expected, State::Dying, AK::memory_order_acquire)) {
-        // It's possible that another thread calls this at almost the same time
-        // as we can't always instantly kill other threads (they may be blocked)
-        // So if we already were called then other threads should stop running
-        // momentarily and we only really need to service the first thread
-        return;
-    }
-
     {
         SpinlockLocker lock(g_scheduler_lock);
+
+        auto expected = State::Running;
+        if (!m_state.compare_exchange_strong(expected, State::Dying, AK::memory_order_acquire)) {
+            // It's possible that another thread calls this at almost the same time
+            // as we can't always instantly kill other threads (they may be blocked)
+            // So if we already were called then other threads should stop running
+            // momentarily and we only really need to service the first thread
+            // NOTE: The first thread marks all threads as dying before it releases the lock, so our caller can rely on that.
+            return;
+        }
+
         set_stopped(false);
 
         // Let go of the TTY, otherwise a slave PTY may keep the master PTY from
