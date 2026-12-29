@@ -451,6 +451,12 @@ ErrorOr<void> Region::map(PageDirectory& page_directory, PhysicalAddress paddr, 
 
 void Region::remap_impl(ShouldLockVMObject should_lock_vmobject)
 {
+    // The VMObject has to be locked before the page directory, see map_impl().
+    if (should_lock_vmobject == ShouldLockVMObject::Yes) {
+        SpinlockLocker vmobject_lock(vmobject().m_lock);
+        return remap_impl(ShouldLockVMObject::No);
+    }
+
     // See remap_vmobject_page().
     auto page_directory = m_page_directory;
     if (!page_directory)
