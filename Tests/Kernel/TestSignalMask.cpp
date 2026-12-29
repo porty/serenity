@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Atomic.h>
 #include <LibTest/TestCase.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static pid_t fork_child_blocking_all_signals()
@@ -213,4 +215,39 @@ TEST_CASE(process_signals_are_not_lost_when_threads_block_them_or_exit)
         change_sigusr1_mask(SIG_BLOCK);
     }
     change_sigusr1_mask(SIG_UNBLOCK);
+}
+
+TEST_CASE(signal_reaches_a_thread_spinning_in_userspace)
+{
+    pid_t child = fork();
+    VERIFY(child != -1);
+    if (child == 0) {
+        static Atomic<bool> delivered { false };
+        signal(SIGUSR1, [](int) { delivered.store(true); });
+        pthread_t spinner;
+        VERIFY(pthread_create(&spinner, nullptr, [](void*) -> void* {
+            while (!delivered.load()) {
+            }
+            for (;;)
+                pause();
+        }, nullptr) == 0);
+
+        // Let the receiver enter its loop, then keep both CPUs busy. Sleeping
+        // after the send could cause the context switch that hides this bug.
+        usleep(300'000);
+        VERIFY(pthread_kill(spinner, SIGUSR1) == 0);
+        auto now = [] {
+            timespec ts {};
+            VERIFY(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+            return ts.tv_sec * 1000 + ts.tv_nsec / 1'000'000;
+        };
+        auto deadline = now() + 200;
+        while (!delivered.load() && now() < deadline) {
+        }
+        _exit(delivered.load() ? 0 : 1);
+    }
+    int status = 0;
+    VERIFY(waitpid(child, &status, 0) == child);
+    EXPECT(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
 }
