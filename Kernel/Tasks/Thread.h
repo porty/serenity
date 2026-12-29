@@ -396,7 +396,7 @@ public:
             Vector<BlockerInfo, 4> taken_blockers;
             taken_blockers.try_ensure_capacity(move_count).release_value_but_fixme_should_propagate_errors();
             for (size_t i = 0; i < move_count; i++)
-                taken_blockers.unchecked_append(m_blockers.take(i));
+                taken_blockers.unchecked_append(m_blockers[i]);
             m_blockers.remove(0, move_count);
             return taken_blockers;
         }
@@ -411,7 +411,7 @@ public:
             }
             m_blockers.try_ensure_capacity(m_blockers.size() + blockers_to_append.size()).release_value_but_fixme_should_propagate_errors();
             for (size_t i = 0; i < blockers_to_append.size(); i++)
-                m_blockers.unchecked_append(blockers_to_append.take(i));
+                m_blockers.unchecked_append(blockers_to_append[i]);
             blockers_to_append.clear();
         }
 
@@ -469,6 +469,7 @@ public:
         virtual StringView state_string() const override { return "Futex"sv; }
         virtual void will_unblock_immediately_without_blocking(UnblockImmediatelyReason) override { }
         virtual bool setup_blocker() override;
+        virtual void finalize() override;
 
         u32 bitset() const { return m_bitset; }
 
@@ -483,7 +484,9 @@ public:
         bool unblock(bool force = false);
 
     protected:
-        FutexQueue* m_pending_wait_queue;
+        // The queue we are in, or are about to be added to. We can be moved to another one, so our caller can't keep it alive for us.
+        LockRefPtr<FutexQueue> m_queue;
+        bool m_has_imminent_wait { true };
         u32 m_bitset { 0 };
         InterruptsState m_previous_interrupts_state { InterruptsState::Disabled };
         bool m_did_unblock { false };

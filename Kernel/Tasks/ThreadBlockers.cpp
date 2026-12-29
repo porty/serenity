@@ -147,27 +147,46 @@ bool Thread::DeprecatedWaitQueueBlocker::unblock()
 }
 
 Thread::FutexBlocker::FutexBlocker(FutexQueue& futex_queue, u32 bitset)
-    : m_pending_wait_queue(&futex_queue)
+    : m_queue(futex_queue)
     , m_bitset(bitset)
 {
 }
 
 bool Thread::FutexBlocker::setup_blocker()
 {
-    return add_to_blocker_set(*exchange(m_pending_wait_queue, nullptr));
+    m_has_imminent_wait = false;
+    return add_to_blocker_set(*m_queue);
+}
+
+void Thread::FutexBlocker::finalize()
+{
+    // We can be moved to another queue at any time until we are removed. Our lock is being held while that's in progress.
+    // So if the queue changed, we have to remove ourselves from the new one as well.
+    auto current_queue = [this] {
+        SpinlockLocker lock(m_lock);
+        return m_queue;
+    };
+    for (auto queue = current_queue();;) {
+        queue->remove_blocker(*this);
+        auto new_queue = current_queue();
+        if (new_queue == queue)
+            break;
+        queue = move(new_queue);
+    }
 }
 
 Thread::FutexBlocker::~FutexBlocker()
 {
     // A pending signal can make block_impl return before setup_blocker.
-    if (m_pending_wait_queue)
-        m_pending_wait_queue->cancel_imminent_wait();
+    if (m_has_imminent_wait)
+        m_queue->cancel_imminent_wait();
 }
 
 void Thread::FutexBlocker::finish_requeue(FutexQueue& futex_queue)
 {
     VERIFY(m_lock.is_locked_by_current_processor());
     set_blocker_set_raw_locked(&futex_queue);
+    m_queue = futex_queue;
     // We can now release the lock
     m_lock.unlock(m_previous_interrupts_state);
 }
