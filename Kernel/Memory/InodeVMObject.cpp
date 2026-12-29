@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
+#include <AK/ScopeGuard.h>
 #include <Kernel/FileSystem/Inode.h>
 #include <Kernel/Memory/InodeVMObject.h>
 
@@ -62,22 +64,47 @@ void InodeVMObject::set_page_dirty(size_t page_index, bool is_dirty)
 
 int InodeVMObject::release_all_clean_pages()
 {
-    return try_release_clean_pages(page_count());
+    SpinlockLocker locker(m_lock);
+    return release_clean_pages_locked(page_count());
 }
 
-int InodeVMObject::try_release_clean_pages(int page_amount)
+int InodeVMObject::release_clean_pages_if_unlocked(int page_amount)
 {
-    SpinlockLocker locker(m_lock);
+    auto previous_interrupts_state = m_lock.try_lock();
+    if (!previous_interrupts_state.has_value())
+        return 0;
+    ScopeGuard unlock_guard = [&] { m_lock.unlock(*previous_interrupts_state); };
+    return release_clean_pages_locked(page_amount);
+}
 
+int InodeVMObject::release_clean_pages_locked(int page_amount)
+{
+    VERIFY(m_lock.is_locked());
+    if (m_writeback_in_progress)
+        return 0;
+
+    // Other processors can use a page until it's unmapped and their TLBs are flushed, so we have to keep it alive until then.
     int count = 0;
+    Array<RefPtr<PhysicalRAMPage>, 256> released_pages;
+    size_t released_page_count = 0;
+    auto unmap_released_pages = [&] {
+        if (released_page_count == 0)
+            return;
+        remap_regions_locked();
+        for (auto& page : released_pages)
+            page = nullptr;
+        released_page_count = 0;
+    };
+
     for (size_t i = 0; i < page_count() && count < page_amount; ++i) {
         if (!m_dirty_pages.get(i) && m_physical_pages[i]) {
-            m_physical_pages[i] = nullptr;
+            if (released_page_count == released_pages.size())
+                unmap_released_pages();
+            released_pages[released_page_count++] = move(m_physical_pages[i]);
             ++count;
         }
     }
-    if (count)
-        remap_regions_locked();
+    unmap_released_pages();
     return count;
 }
 

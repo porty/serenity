@@ -199,6 +199,7 @@ public:
     }
 
     Process* process() { return m_process; }
+    Process const* process() const { return m_process; }
 
     RecursiveSpinlock<LockRank::None>& get_lock() { return m_lock; }
 

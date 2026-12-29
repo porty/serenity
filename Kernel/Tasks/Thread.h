@@ -396,7 +396,7 @@ public:
             Vector<BlockerInfo, 4> taken_blockers;
             taken_blockers.try_ensure_capacity(move_count).release_value_but_fixme_should_propagate_errors();
             for (size_t i = 0; i < move_count; i++)
-                taken_blockers.unchecked_append(m_blockers.take(i));
+                taken_blockers.unchecked_append(m_blockers[i]);
             m_blockers.remove(0, move_count);
             return taken_blockers;
         }
@@ -411,7 +411,7 @@ public:
             }
             m_blockers.try_ensure_capacity(m_blockers.size() + blockers_to_append.size()).release_value_but_fixme_should_propagate_errors();
             for (size_t i = 0; i < blockers_to_append.size(); i++)
-                m_blockers.unchecked_append(blockers_to_append.take(i));
+                m_blockers.unchecked_append(blockers_to_append[i]);
             blockers_to_append.clear();
         }
 
@@ -444,11 +444,17 @@ public:
 
     class DeprecatedWaitQueueBlocker final : public Blocker {
     public:
-        explicit DeprecatedWaitQueueBlocker(DeprecatedWaitQueue&, StringView block_reason = {});
+        enum class Interruptible {
+            No,
+            Yes,
+        };
+
+        explicit DeprecatedWaitQueueBlocker(DeprecatedWaitQueue&, StringView block_reason = {}, Interruptible = Interruptible::Yes);
         virtual ~DeprecatedWaitQueueBlocker();
 
         virtual Type blocker_type() const override { return Type::Queue; }
-        virtual StringView state_string() const override { return m_block_reason.is_null() ? m_block_reason : "Queue"sv; }
+        virtual StringView state_string() const override { return m_block_reason.is_null() ? "Queue"sv : m_block_reason; }
+        virtual bool can_be_interrupted() const override { return m_interruptible == Interruptible::Yes; }
         virtual void will_unblock_immediately_without_blocking(UnblockImmediatelyReason) override { }
         virtual bool setup_blocker() override;
 
@@ -457,6 +463,7 @@ public:
     protected:
         DeprecatedWaitQueue& m_wait_queue;
         StringView m_block_reason;
+        Interruptible m_interruptible;
         bool m_did_unblock { false };
     };
 
@@ -469,6 +476,7 @@ public:
         virtual StringView state_string() const override { return "Futex"sv; }
         virtual void will_unblock_immediately_without_blocking(UnblockImmediatelyReason) override { }
         virtual bool setup_blocker() override;
+        virtual void finalize() override;
 
         u32 bitset() const { return m_bitset; }
 
@@ -483,7 +491,9 @@ public:
         bool unblock(bool force = false);
 
     protected:
-        FutexQueue& m_futex_queue;
+        // The queue we are in, or are about to be added to. We can be moved to another one, so our caller can't keep it alive for us.
+        LockRefPtr<FutexQueue> m_queue;
+        bool m_has_imminent_wait { true };
         u32 m_bitset { 0 };
         InterruptsState m_previous_interrupts_state { InterruptsState::Disabled };
         bool m_did_unblock { false };
@@ -900,6 +910,7 @@ public:
     DispatchSignalResult dispatch_one_pending_signal();
     DispatchSignalResult dispatch_signal(u8 signal, Optional<SignalFaultInfo> info = {});
     void check_dispatch_pending_signal();
+    void set_defer_signal_handlers(bool defer) { m_defer_signal_handlers = defer; }
     [[nodiscard]] bool has_unmasked_pending_signals() const { return m_have_any_unmasked_pending_signals.load(AK::memory_order_consume); }
     [[nodiscard]] bool should_ignore_signal(u8 signal) const;
     [[nodiscard]] bool has_signal_handler(u8 signal) const;
@@ -1133,6 +1144,9 @@ private:
         void thread_finalizing()
         {
             SpinlockLocker lock(m_lock);
+            // A thread that was killed never called Thread::exit(), so there's no exit value to hand out. Its joiner can still be in
+            // here if it was killed as well but didn't get to run yet.
+            m_thread_did_exit = true;
             do_unblock_joiner();
         }
         void* exit_value() const
@@ -1202,6 +1216,7 @@ private:
     u32 m_pending_process_signals { 0 }; // The subset of m_pending_signals that was sent to the whole process.
     u8 m_currently_handled_signal { 0 };
     u32 m_signal_mask { 0 };
+    bool m_defer_signal_handlers { false };
     Optional<Memory::VirtualRange> m_alternative_signal_stack;
     SignalBlockerSet m_signal_blocker_set;
     FlatPtr m_kernel_stack_base { 0 };

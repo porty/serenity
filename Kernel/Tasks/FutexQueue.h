@@ -19,7 +19,8 @@ public:
     FutexQueue();
     virtual ~FutexQueue();
 
-    ErrorOr<u32> wake_n_requeue(u32, Function<ErrorOr<FutexQueue*>()> const&, u32, bool&, bool&);
+    // This consumes an imminent wait of the target queue.
+    u32 wake_n_requeue(u32 wake_count, FutexQueue& target_futex_queue, u32 requeue_count, bool& is_empty, bool& is_empty_target);
     u32 wake_n(u32, Optional<u32> const&, bool&);
     u32 wake_all(bool&);
 
@@ -30,6 +31,7 @@ public:
     }
 
     bool queue_imminent_wait();
+    void cancel_imminent_wait();
     bool try_remove();
 
     bool is_empty_and_no_imminent_waits()

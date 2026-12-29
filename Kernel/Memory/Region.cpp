@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/StringView.h>
 #include <Kernel/Arch/PageDirectory.h>
 #include <Kernel/Arch/PageFault.h>
@@ -57,11 +58,25 @@ Region::Region(VirtualRange const& range, NonnullLockRefPtr<VMObject> vmobject, 
     m_vmobject->add_region(*this);
 }
 
+bool Region::may_have_dirtied_inode_pages() const
+{
+    // The region might have been writable earlier, if the file was opened for writing.
+    return vmobject().is_shared_inode() && (is_writable() || mmapped_from_writable());
+}
+
+void Region::destroy(NonnullOwnPtr<Region> region)
+{
+    VERIFY(!Processor::in_critical());
+
+    NonnullLockRefPtr<VMObject> vmobject = region->vmobject();
+    bool needs_writeback = region->may_have_dirtied_inode_pages();
+    delete region.leak_ptr();
+    if (needs_writeback)
+        (void)static_cast<SharedInodeVMObject&>(*vmobject).sync_before_destroying();
+}
+
 Region::~Region()
 {
-    if (is_writable() && vmobject().is_shared_inode())
-        (void)static_cast<SharedInodeVMObject&>(vmobject()).sync_before_destroying();
-
     m_vmobject->remove_region(*this);
 
     if (m_page_directory) {
@@ -278,7 +293,14 @@ bool Region::map_individual_page_impl(size_t page_index, ShouldLockVMObject shou
 
 bool Region::remap_vmobject_page(size_t page_index, NonnullRefPtr<PhysicalRAMPage> physical_page, ShouldLockVMObject should_lock_vmobject)
 {
-    SpinlockLocker page_lock(m_page_directory->get_lock());
+    // The VMObject may be used by other address spaces, which don't prevent this region from being mapped or unmapped right now.
+    // If it's not mapped yet, map() will take the current state of the VMObject into account.
+    auto page_directory = m_page_directory;
+    if (!page_directory)
+        return true;
+    SpinlockLocker page_lock(page_directory->get_lock());
+    if (!m_page_directory)
+        return true;
 
     // NOTE: `page_index` is a VMObject page index, so first we convert it to a Region page index.
     if (!translate_vmobject_page(page_index))
@@ -301,13 +323,32 @@ void Region::unmap_with_locks_held(ShouldFlushTLB should_flush_tlb, SpinlockLock
 {
     if (!m_page_directory)
         return;
+    // Other processors can still walk a page table after it has been removed from the page directory, since they may have cached
+    // the page directory entry. So we can only release the page tables once the TLBs are flushed.
+    Array<RefPtr<PhysicalRAMPage>, 32> released_page_tables;
+    size_t released_page_table_count = 0;
+    size_t first_unflushed_page = 0;
+    auto flush_and_release_page_tables = [&](size_t end_page) {
+        if (should_flush_tlb == ShouldFlushTLB::Yes)
+            MemoryManager::flush_tlb(m_page_directory, vaddr_from_page_index(first_unflushed_page), end_page - first_unflushed_page);
+        for (auto& page_table : released_page_tables)
+            page_table = nullptr;
+        released_page_table_count = 0;
+        first_unflushed_page = end_page;
+    };
+
     size_t count = page_count();
     for (size_t i = 0; i < count; ++i) {
         auto vaddr = vaddr_from_page_index(i);
-        MM.release_pte(*m_page_directory, vaddr, i == count - 1 ? MemoryManager::IsLastPTERelease::Yes : MemoryManager::IsLastPTERelease::No);
+        auto page_table = MM.release_pte(*m_page_directory, vaddr, i == count - 1 ? MemoryManager::IsLastPTERelease::Yes : MemoryManager::IsLastPTERelease::No);
+        if (!page_table)
+            continue;
+        released_page_tables[released_page_table_count++] = move(page_table);
+        if (released_page_table_count == released_page_tables.size())
+            flush_and_release_page_tables(i + 1);
     }
-    if (should_flush_tlb == ShouldFlushTLB::Yes)
-        MemoryManager::flush_tlb(m_page_directory, vaddr(), page_count());
+    if (first_unflushed_page < count)
+        flush_and_release_page_tables(count);
     m_page_directory = nullptr;
 }
 
@@ -319,6 +360,14 @@ void Region::set_page_directory(PageDirectory& page_directory)
 
 ErrorOr<void> Region::map_impl(PageDirectory& page_directory, ShouldLockVMObject should_lock_vmobject, ShouldFlushTLB should_flush_tlb, bool readable, bool writeable)
 {
+    // Page fault handlers and VMObject::remap_regions() lock the VMObject before the page directory. We need to use the same
+    // order, or two processors could wait for each other forever. This also keeps the VMObject unchanged while we are mapping it.
+    if (should_lock_vmobject == ShouldLockVMObject::Yes) {
+        SpinlockLocker vmobject_lock(vmobject().m_lock);
+        return map_impl(page_directory, ShouldLockVMObject::No, should_flush_tlb, readable, writeable);
+    }
+
+    VERIFY(vmobject().m_lock.is_locked());
     SpinlockLocker page_lock(page_directory.get_lock());
 
     // FIXME: Find a better place for this sanity check(?)
@@ -347,6 +396,8 @@ ErrorOr<void> Region::map(PageDirectory& page_directory, ShouldFlushTLB should_f
     // Flushing the data cache requires this region to be in the current address space,
     // or in the always mapped kernel address space.
     VERIFY(&page_directory == Memory::PageDirectory::find_current() || &page_directory == &MM.kernel_page_directory());
+
+    MM.prepare_for_allocating_page_tables(page_count() / 512 + 2);
 
     // NOTE: The !Processor::current().has_self_snooping() check assumes that either all or none of
     //       the processors in an SMP system support self-snooping, since a context switch can happen
@@ -402,12 +453,25 @@ ErrorOr<void> Region::map(PageDirectory& page_directory, PhysicalAddress paddr, 
 
 void Region::remap_impl(ShouldLockVMObject should_lock_vmobject)
 {
-    VERIFY(m_page_directory);
+    // The VMObject has to be locked before the page directory, see map_impl().
+    if (should_lock_vmobject == ShouldLockVMObject::Yes) {
+        SpinlockLocker vmobject_lock(vmobject().m_lock);
+        return remap_impl(ShouldLockVMObject::No);
+    }
+
+    // See remap_vmobject_page().
+    auto page_directory = m_page_directory;
+    if (!page_directory)
+        return;
+    SpinlockLocker page_lock(page_directory->get_lock());
+    if (!m_page_directory)
+        return;
+
     ErrorOr<void> result;
     if (m_vmobject->is_mmio())
-        result = map(*m_page_directory, static_cast<MMIOVMObject const&>(*m_vmobject).base_address());
+        result = map(*page_directory, static_cast<MMIOVMObject const&>(*m_vmobject).base_address());
     else
-        result = map_impl(*m_page_directory, should_lock_vmobject, ShouldFlushTLB::Yes, is_readable(), is_writable());
+        result = map_impl(*page_directory, should_lock_vmobject, ShouldFlushTLB::Yes, is_readable(), is_writable());
     if (result.is_error())
         TODO();
 }
@@ -498,6 +562,14 @@ PageFaultResponse Region::handle_fault(PageFault const& fault)
     // Otherwise this is case b) and we should panic :^(.
 
     {
+        // The page can become copy-on-write (again) at any time if another thread calls fork(). And if another thread is still
+        // handling a fault for this page, it might not have updated the page table yet. Both happens with the VMObject locked.
+        SpinlockLocker vmobject_locker(vmobject().m_lock);
+        if (fault.is_write() && should_cow(page_index_in_region)) {
+            // The next page fault takes care of it.
+            return PageFaultResponse::Continue;
+        }
+
         SpinlockLocker locker(m_page_directory->get_lock());
         auto* page_table_entry = MM.pte(*m_page_directory, fault.vaddr());
 
@@ -615,7 +687,16 @@ PageFaultResponse Region::handle_cow_fault(size_t page_index_in_region)
 
     SpinlockLocker vmobject_locker(vmobject().m_lock);
 
-    auto response = reinterpret_cast<AnonymousVMObject&>(vmobject()).handle_cow_fault(page_index_in_vmobject, vaddr().offset(page_index_in_region * PAGE_SIZE));
+    // Another thread may have handled a fault for this page before we got the lock.
+    if (!should_cow(page_index_in_region)) {
+        if (!remap_vmobject_page(page_index_in_vmobject, *physical_page_slot(page_index_in_region)))
+            return PageFaultResponse::OutOfMemory;
+        return PageFaultResponse::Continue;
+    }
+
+    // The process we shared the page with can drop it at any time, so keep it alive until no other processor can use it through this region.
+    RefPtr<PhysicalRAMPage> replaced_page;
+    auto response = reinterpret_cast<AnonymousVMObject&>(vmobject()).handle_cow_fault(page_index_in_vmobject, vaddr().offset(page_index_in_region * PAGE_SIZE), replaced_page);
     if (!remap_vmobject_page(page_index_in_vmobject, *vmobject().physical_pages()[page_index_in_vmobject]))
         return PageFaultResponse::OutOfMemory;
     return response;

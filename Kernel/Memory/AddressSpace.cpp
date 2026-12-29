@@ -12,6 +12,7 @@
 #include <Kernel/Memory/AnonymousVMObject.h>
 #include <Kernel/Memory/InodeVMObject.h>
 #include <Kernel/Memory/MemoryManager.h>
+#include <Kernel/Memory/SharedInodeVMObject.h>
 #include <Kernel/Security/Random.h>
 #include <Kernel/Tasks/PerformanceManager.h>
 #include <Kernel/Tasks/PowerStateSwitchTask.h>
@@ -43,7 +44,12 @@ AddressSpace::AddressSpace(NonnullLockRefPtr<PageDirectory> page_directory, Virt
 {
 }
 
-AddressSpace::~AddressSpace() = default;
+AddressSpace::~AddressSpace()
+{
+    // NOTE: This can block, see Region::destroy(). Don't destroy an address space while holding a spinlock.
+    while (auto region = take_first_region())
+        Region::destroy(region.release_nonnull());
+}
 
 ErrorOr<void> AddressSpace::unmap_mmap_range(VirtualAddress addr, size_t size)
 {
@@ -238,6 +244,31 @@ NonnullOwnPtr<Region> AddressSpace::take_region(Region& region)
     return NonnullOwnPtr { NonnullOwnPtr<Region>::Adopt, region };
 }
 
+OwnPtr<Region> AddressSpace::take_first_region()
+{
+    if (m_region_tree.regions().is_empty())
+        return {};
+    return take_region(*m_region_tree.regions().begin());
+}
+
+ErrorOr<void> AddressSpace::collect_inode_mappings(VirtualRange const& range, Vector<InodeMapping, 4>& mappings)
+{
+    for (auto* region : TRY(find_regions_intersecting(range))) {
+        if (region->vmobject().is_inode())
+            TRY(mappings.try_append({ static_cast<InodeVMObject&>(region->vmobject()), region->may_have_dirtied_inode_pages() }));
+    }
+    return {};
+}
+
+void AddressSpace::release_inode_mappings(Vector<InodeMapping, 4>& mappings)
+{
+    for (auto& mapping : mappings) {
+        if (mapping.needs_writeback)
+            (void)static_cast<SharedInodeVMObject&>(*mapping.vmobject).sync_before_destroying();
+    }
+    mappings.clear();
+}
+
 Region* AddressSpace::find_region_from_range(VirtualRange const& range)
 {
     auto* found_region = m_region_tree.regions().find(range.base().get());
@@ -335,18 +366,14 @@ void AddressSpace::dump_regions()
     MM.dump_kernel_regions();
 }
 
-void AddressSpace::remove_all_regions(Badge<Process>)
+void AddressSpace::unmap_all_regions(Badge<Process>)
 {
     if (!g_in_system_shutdown)
         VERIFY(Thread::current() == g_finalizer);
 
-    {
-        SpinlockLocker pd_locker(m_page_directory->get_lock());
-        for (auto& region : m_region_tree.regions())
-            region.unmap_with_locks_held(ShouldFlushTLB::No, pd_locker);
-    }
-
-    m_region_tree.delete_all_regions_assuming_they_are_unmapped();
+    SpinlockLocker pd_locker(m_page_directory->get_lock());
+    for (auto& region : m_region_tree.regions())
+        region.unmap_with_locks_held(ShouldFlushTLB::No, pd_locker);
 }
 
 size_t AddressSpace::amount_dirty_private() const

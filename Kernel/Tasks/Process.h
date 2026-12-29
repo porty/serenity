@@ -42,6 +42,7 @@
 #include <Kernel/Tasks/PerformanceEventBuffer.h>
 #include <Kernel/Tasks/ProcessGroup.h>
 #include <Kernel/Tasks/Thread.h>
+#include <Kernel/Tasks/WaitQueue.h>
 #include <Kernel/UnixTypes.h>
 #include <LibELF/ELFABI.h>
 
@@ -642,6 +643,20 @@ public:
     PerformanceEventBuffer const* perf_events() const { return m_perf_event_buffer; }
 
     RecursiveSpinlockProtected<OwnPtr<Memory::AddressSpace>, LockRank::None>& address_space() { return m_space; }
+
+    // The callback is called with the address space that uses the given page directory, or nullptr if there is none.
+    // This is not the current one for a thread that is loading a new program in exec().
+    template<typename Callback>
+    auto with_address_space_of_page_directory(Memory::PageDirectory const& page_directory, Callback callback)
+    {
+        return m_space.with([&](auto& space) {
+            for (auto* candidate : { space.ptr(), m_space_being_loaded }) {
+                if (candidate && &candidate->page_directory() == &page_directory)
+                    return callback(candidate);
+            }
+            return callback(static_cast<Memory::AddressSpace*>(nullptr));
+        });
+    }
     RecursiveSpinlockProtected<OwnPtr<Memory::AddressSpace>, LockRank::None> const& address_space() const { return m_space; }
 
     // Use this instead of address_space().with() to remove or replace regions in the given range.
@@ -654,14 +669,19 @@ public:
     auto with_address_space_without_page_faults_in_range(Memory::VirtualRange const& range, Callback callback)
     {
         using ResultType = decltype(callback(declval<OwnPtr<Memory::AddressSpace>&>()));
+        Vector<Memory::AddressSpace::InodeMapping, 4> inode_mappings;
         for (;;) {
             auto result = address_space().with([&](auto& space) -> Optional<ResultType> {
                 if (space->has_page_faults_in_progress(range))
                     return {};
+                if (auto collect_result = space->collect_inode_mappings(range, inode_mappings); collect_result.is_error())
+                    return ResultType { collect_result.release_error() };
                 return callback(space);
             });
-            if (result.has_value())
+            if (result.has_value()) {
+                Memory::AddressSpace::release_inode_mappings(inode_mappings);
                 return result.release_value();
+            }
             // Sleep instead of just yielding, as the other thread may have a lower priority than this one.
             // A pending signal must not interrupt this, or we would spin without letting that thread run.
             auto* current_thread = Thread::current();
@@ -747,7 +767,7 @@ private:
     ErrorOr<NonnullRefPtr<Thread>> attach_resources(NonnullOwnPtr<Memory::AddressSpace>&&, Process* fork_parent);
     static ProcessID allocate_pid();
 
-    void kill_threads_except_self();
+    ErrorOr<void> kill_threads_except_self();
     void kill_all_threads();
     ErrorOr<void> dump_core();
     ErrorOr<void> dump_perfcore();
@@ -823,6 +843,9 @@ private:
     RecursiveSpinlockProtected<Name, LockRank::None> m_name;
 
     RecursiveSpinlockProtected<OwnPtr<Memory::AddressSpace>, LockRank::None> m_space;
+    // The address space the thread that is currently in exec() loads the new program into. Protected by m_space's lock.
+    Memory::AddressSpace* m_space_being_loaded { nullptr };
+    WaitQueue m_thread_removed_wait_queue;
 
     RecursiveSpinlock<LockRank::None> mutable m_protected_data_lock;
     AtomicEdgeAction<u32> m_protected_data_refs;

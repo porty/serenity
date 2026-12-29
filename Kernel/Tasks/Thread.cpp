@@ -111,6 +111,8 @@ Thread::BlockResult Thread::block_impl(BlockTimeout const& timeout, Blocker& blo
 {
     VERIFY(!Processor::current_in_irq());
     VERIFY(this == Thread::current());
+    // We may resume on a different processor, so we must not hold any spinlocks here.
+    VERIFY(Processor::in_critical() == 0);
     ScopedCritical critical;
 
     SpinlockLocker scheduler_lock(g_scheduler_lock);
@@ -118,8 +120,14 @@ Thread::BlockResult Thread::block_impl(BlockTimeout const& timeout, Blocker& blo
     // Don't let signals unblock threads that are blocked inside a page fault handler.
     // This prevents threads from EINTR'ing the inode read in an inode page fault.
     // FIXME: There's probably a better way to solve this.
-    if (has_unmasked_pending_signals() && !is_handling_page_fault())
+    bool can_be_interrupted = blocker.can_be_interrupted() && !is_handling_page_fault();
+    if (has_unmasked_pending_signals() && can_be_interrupted)
         return BlockResult::InterruptedBySignal;
+
+    // set_should_die() only wakes up threads that are blocked already. So if we were killed just before getting here, nobody would
+    // wake us up anymore.
+    if (m_should_die && can_be_interrupted)
+        return BlockResult::InterruptedByDeath;
 
     SpinlockLocker block_lock(m_block_lock);
     // We need to hold m_block_lock so that nobody can unblock a blocker as soon
@@ -225,6 +233,9 @@ void Thread::block(Kernel::Mutex& lock, SpinlockLocker<Spinlock<LockRank::None>>
 {
     VERIFY(!Processor::current_in_irq());
     VERIFY(this == Thread::current());
+    // We may resume on a different processor, so we must not hold any spinlocks here, except for the one protecting the mutex, which we release below.
+    // The critical section block_impl() is in while it relocks the big lock is fine, since it doesn't belong to a spinlock.
+    VERIFY(Processor::in_critical() == 1 || (Processor::in_critical() == 2 && &lock == &process().big_lock()));
     ScopedCritical critical;
 
     SpinlockLocker scheduler_lock(g_scheduler_lock);
@@ -967,6 +978,9 @@ DispatchSignalResult Thread::dispatch_signal(u8 signal, Optional<SignalFaultInfo
         // the thread, so just defer processing the signal to later.
         return DispatchSignalResult::Deferred;
     }
+
+    if (m_defer_signal_handlers && !action.handler_or_sigaction.is_null())
+        return DispatchSignalResult::Deferred;
 
     // Mark this signal as handled.
     m_pending_signals &= ~(1 << (signal - 1));

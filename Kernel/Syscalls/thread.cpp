@@ -98,6 +98,9 @@ ErrorOr<FlatPtr> Process::sys$create_thread(void* (*entry)(void*), Userspace<Sys
     thread->set_priority(requested_thread_priority);
     // "The signal state of the new thread shall be initialized as follows: The signal mask shall be inherited from the creating thread."
     thread->set_signal_mask_while_locked(Thread::current()->signal_mask());
+    // If we have been killed together with the other threads of this process, this one didn't exist yet.
+    if (Thread::current()->should_die())
+        thread->set_should_die();
     thread->set_state(Thread::State::Runnable);
     return thread->tid().value();
 }

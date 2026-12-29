@@ -807,7 +807,17 @@ void ProcessorBase::flush_entire_tlb_local()
 
 void ProcessorBase::flush_tlb(Memory::PageDirectory const* page_directory, VirtualAddress vaddr, size_t page_count)
 {
-    if (s_smp_enabled && (!Memory::is_user_address(vaddr) || Process::current().thread_count() > 1))
+    // A mapping can only be flushed locally if no other processor can be using it. That's the case for the user mappings of the
+    // current process if it is single-threaded. Note that we can also get here for the page directory of another process,
+    // e.g. when changing the pages of a shared VMObject.
+    auto may_be_used_by_other_processors = [&] {
+        if (!Memory::is_user_address(vaddr))
+            return true;
+        auto& current_process = Process::current();
+        return page_directory->process() != &current_process || current_process.thread_count() > 1;
+    };
+
+    if (s_smp_enabled && may_be_used_by_other_processors())
         Processor::smp_broadcast_flush_tlb(page_directory, vaddr, page_count);
     else
         flush_tlb_local(vaddr, page_count);
@@ -962,6 +972,8 @@ void Processor::smp_cleanup_message(ProcessorMessage& msg)
 bool Processor::smp_process_pending_messages()
 {
     VERIFY(s_smp_enabled);
+    VERIFY_INTERRUPTS_DISABLED();
+    VERIFY(this == &Processor::current());
 
     bool did_process = false;
     enter_critical();
@@ -1054,6 +1066,7 @@ bool Processor::smp_enqueue_message(ProcessorMessage& msg)
 
 void Processor::smp_broadcast_message(ProcessorMessage& msg)
 {
+    VERIFY_INTERRUPTS_DISABLED();
     auto& current_processor = Processor::current();
 
     dbgln_if(SMP_DEBUG, "SMP[{}]: Broadcast message {} to cpus: {} processor: {}", current_processor.id(), VirtualAddress(&msg), count(), VirtualAddress(&current_processor));
@@ -1095,6 +1108,7 @@ void Processor::smp_broadcast_wait_sync(ProcessorMessage& msg)
 
 void Processor::smp_unicast_message(u32 cpu, ProcessorMessage& msg, bool async)
 {
+    VERIFY_INTERRUPTS_DISABLED();
     auto& current_processor = Processor::current();
     VERIFY(cpu != current_processor.id());
     auto& target_processor = processors()[cpu];
@@ -1134,6 +1148,9 @@ void Processor::smp_unicast(u32 cpu, Function<void()> callback, bool async)
 
 void Processor::smp_broadcast_flush_tlb(Memory::PageDirectory const* page_directory, VirtualAddress vaddr, size_t page_count)
 {
+    // We flush our own TLB and leave the other ones to the other processors, so we must not move to another one in between.
+    InterruptDisabler disabler;
+
     auto& msg = smp_get_from_pool();
     msg.async = false;
     msg.type = ProcessorMessage::FlushTlb;

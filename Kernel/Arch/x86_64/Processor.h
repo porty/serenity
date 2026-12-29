@@ -267,7 +267,9 @@ ALWAYS_INLINE void ProcessorBase::pause()
 ALWAYS_INLINE void ProcessorBase::wait_check()
 {
     Processor::pause();
-    if (Processor::is_smp_enabled())
+    // If interrupts are enabled the IPI takes care of any messages. We could also be moved to another processor
+    // at any time in that case, so we must not process the messages of what was the current processor.
+    if (Processor::is_smp_enabled() && !Processor::are_interrupts_enabled())
         Processor::current().smp_process_pending_messages();
 }
 

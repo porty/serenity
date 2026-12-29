@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Atomic.h>
+#include <AK/Optional.h>
 #include <AK/Types.h>
 #include <Kernel/Arch/Processor.h>
 #include <Kernel/Locking/LockRank.h>
@@ -28,6 +29,20 @@ public:
         Processor::disable_interrupts();
         while (m_lock.exchange(1, AK::memory_order_acquire) != 0)
             Processor::wait_check();
+        track_lock_acquire(m_rank);
+        return previous_interrupts_state;
+    }
+
+    [[nodiscard]] Optional<InterruptsState> try_lock()
+    {
+        InterruptsState previous_interrupts_state = Processor::interrupts_state();
+        Processor::enter_critical();
+        Processor::disable_interrupts();
+        if (m_lock.exchange(1, AK::memory_order_acquire) != 0) {
+            Processor::leave_critical();
+            Processor::restore_interrupts_state(previous_interrupts_state);
+            return {};
+        }
         track_lock_acquire(m_rank);
         return previous_interrupts_state;
     }
@@ -106,7 +121,14 @@ public:
 
     [[nodiscard]] ALWAYS_INLINE bool is_locked_by_current_processor() const
     {
-        return m_lock.load(AK::memory_order_relaxed) == FlatPtr(&Processor::current());
+        // We must not move to another processor between reading the lock and getting the current processor.
+        // Otherwise we could mistake a lock that is held by another thread for ours.
+        InterruptsState previous_interrupts_state = Processor::interrupts_state();
+        Processor::disable_interrupts();
+        FlatPtr owner = m_lock.load(AK::memory_order_relaxed);
+        bool is_ours = owner == FlatPtr(&Processor::current());
+        Processor::restore_interrupts_state(previous_interrupts_state);
+        return is_ours;
     }
 
     ALWAYS_INLINE void initialize()

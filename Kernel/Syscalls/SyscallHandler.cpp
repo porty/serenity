@@ -118,6 +118,25 @@ NEVER_INLINE void syscall_handler(TrapFrame* trap)
     auto* current_thread = Thread::current();
     VERIFY(current_thread->previous_mode() == ExecutionMode::User);
     auto& process = current_thread->process();
+
+    FlatPtr function;
+    FlatPtr arg1;
+    FlatPtr arg2;
+    FlatPtr arg3;
+    FlatPtr arg4;
+    regs.capture_syscall_params(function, arg1, arg2, arg3, arg4);
+
+    // Signals can be dispatched on any context switch, even in the middle of a syscall. The state that is restored once the handler
+    // returns contains the signal mask at that time, which would undo the change that sigprocmask() is about to make.
+    // So signal handlers have to wait for the end of this syscall.
+    current_thread->set_defer_signal_handlers(function == SC_sigprocmask);
+
+#if ARCH(X86_64)
+    // The syscall entry point leaves interrupts disabled, so there can't be a context switch before we get here.
+    VERIFY_INTERRUPTS_DISABLED();
+    Processor::enable_interrupts();
+#endif
+
     if (process.is_dying()) {
         // It's possible this thread is just about to make a syscall while another is
         // is killing our process.
@@ -148,13 +167,6 @@ NEVER_INLINE void syscall_handler(TrapFrame* trap)
 
     Memory::MemoryManager::validate_syscall_preconditions(process, regs);
 
-    FlatPtr function;
-    FlatPtr arg1;
-    FlatPtr arg2;
-    FlatPtr arg3;
-    FlatPtr arg4;
-    regs.capture_syscall_params(function, arg1, arg2, arg3, arg4);
-
     auto result = Syscall::handle(regs, function, arg1, arg2, arg3, arg4);
 
     if (result.is_error()) {
@@ -170,6 +182,7 @@ NEVER_INLINE void syscall_handler(TrapFrame* trap)
 
     current_thread->yield_if_should_be_stopped();
 
+    current_thread->set_defer_signal_handlers(false);
     current_thread->check_dispatch_pending_signal();
 
     // If the previous mode somehow changed something is seriously messed up...

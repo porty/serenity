@@ -469,10 +469,9 @@ void Scheduler::timer_tick()
     if (current_thread->tick())
         return;
 
-    if (!current_thread->is_idle_thread() && !peek_next_runnable_thread()) {
-        // If no other thread is ready to be scheduled we don't need to
-        // switch to the idle thread. Just give the current thread another
-        // time slice and let it run!
+    if (!current_thread->is_idle_thread() && !current_thread->has_unmasked_pending_signals() && !peek_next_runnable_thread()) {
+        // Signal dispatch runs when we switch back to the interrupted thread.
+        // Only skip the switch if there is no signal to dispatch and no work.
         current_thread->set_ticks_left(time_slice_for(*current_thread));
         current_thread->did_schedule();
         dbgln_if(SCHEDULER_DEBUG, "Scheduler[{}]: No other threads ready, give {} another timeslice", Processor::current_id(), *current_thread);
@@ -522,6 +521,14 @@ void Scheduler::idle_loop(void*)
 
         if (result == ScheduleResult::NoRunnableThreadFound) {
             // If there is no runnable thread, go to sleep until we get an interrupt.
+
+            // Other processors only send us an interrupt for a new runnable thread if we are marked as idle.
+            // So check again after doing that, as we would miss a thread that became runnable just before.
+            proc.idle_begin();
+            if (peek_next_runnable_thread()) {
+                proc.idle_end();
+                continue;
+            }
 
             // This function causes the processor to go to sleep while interrupts are still disabled.
             // After going to sleep, it will listen for interrupts, and if it receives one, it will wake up again.

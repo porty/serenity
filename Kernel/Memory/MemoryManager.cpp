@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/Assertions.h>
 #include <AK/MemoryStream.h>
 #include <AK/QuickSort.h>
@@ -141,11 +142,16 @@ UNMAP_AFTER_INIT void MemoryManager::unmap_prekernel()
         auto start = g_boot_info.boot_method_specific.multiboot1.start_of_prekernel_image.page_base().get();
         auto end = g_boot_info.boot_method_specific.multiboot1.end_of_prekernel_image.page_base().get();
 
-        for (auto i = start; i <= end; i += PAGE_SIZE)
-            release_pte(kernel_page_directory(), VirtualAddress(i), i == end ? IsLastPTERelease::Yes : IsLastPTERelease::No);
+        // NOTE: The prekernel image is small enough to not need more than two page tables.
+        Array<RefPtr<PhysicalRAMPage>, 2> released_page_tables;
+        size_t released_page_table_count = 0;
+        for (auto i = start; i <= end; i += PAGE_SIZE) {
+            if (auto page_table = release_pte(kernel_page_directory(), VirtualAddress(i), i == end ? IsLastPTERelease::Yes : IsLastPTERelease::No))
+                released_page_tables[released_page_table_count++] = move(page_table);
+        }
         flush_tlb(&kernel_page_directory(), VirtualAddress(start), (end - start) / PAGE_SIZE);
     } else if (g_boot_info.boot_method == BootMethod::EFI) {
-        release_pte(kernel_page_directory(), g_boot_info.boot_method_specific.efi.bootstrap_page_vaddr, IsLastPTERelease::Yes);
+        auto released_page_table = release_pte(kernel_page_directory(), g_boot_info.boot_method_specific.efi.bootstrap_page_vaddr, IsLastPTERelease::Yes);
         flush_tlb(&kernel_page_directory(), g_boot_info.boot_method_specific.efi.bootstrap_page_vaddr);
     }
 }
@@ -985,21 +991,10 @@ PageTableEntry* MemoryManager::ensure_pte(PageDirectory& page_directory, Virtual
     if (pde.is_present())
         return &quickmap_pt(PhysicalAddress(pde.page_table_base()))[page_table_index];
 
-    bool did_purge = false;
-    auto page_table_or_error = allocate_physical_page(ShouldZeroFill::Yes, &did_purge);
-    if (page_table_or_error.is_error()) {
+    auto page_table = allocate_page_table();
+    if (!page_table) {
         dbgln("MM: Unable to allocate page table to map {}", vaddr);
         return nullptr;
-    }
-    auto page_table = page_table_or_error.release_value();
-    if (did_purge) {
-        // If any memory had to be purged, ensure_pte may have been called as part
-        // of the purging process. So we need to re-map the pd in this case to ensure
-        // we're writing to the correct underlying physical page
-        pd = quickmap_pd(page_directory, page_directory_table_index);
-        VERIFY(&pde == &pd[page_directory_index]); // Sanity check
-
-        VERIFY(!pde.is_present()); // Should have not changed
     }
     pde.set_page_table_base(page_table->paddr().get());
     pde.set_user_allowed(true);
@@ -1013,7 +1008,7 @@ PageTableEntry* MemoryManager::ensure_pte(PageDirectory& page_directory, Virtual
     return &quickmap_pt(PhysicalAddress(pde.page_table_base()))[page_table_index];
 }
 
-void MemoryManager::release_pte(PageDirectory& page_directory, VirtualAddress vaddr, IsLastPTERelease is_last_pte_release)
+RefPtr<PhysicalRAMPage> MemoryManager::release_pte(PageDirectory& page_directory, VirtualAddress vaddr, IsLastPTERelease is_last_pte_release)
 {
     VERIFY_INTERRUPTS_DISABLED();
     VERIFY(page_directory.get_lock().is_locked_by_current_processor());
@@ -1039,11 +1034,14 @@ void MemoryManager::release_pte(PageDirectory& page_directory, VirtualAddress va
                 }
             }
             if (all_clear) {
-                get_physical_page_entry(PhysicalAddress { pde.page_table_base() }).allocated.physical_page.unref();
+                // NOTE: This adopts the ref that was leaked in MemoryManager::ensure_pte()
+                auto released_page_table = adopt_ref(get_physical_page_entry(PhysicalAddress { pde.page_table_base() }).allocated.physical_page);
                 pde.clear();
+                return released_page_table;
             }
         }
     }
+    return nullptr;
 }
 
 UNMAP_AFTER_INIT void MemoryManager::initialize(u32 cpu)
@@ -1150,7 +1148,9 @@ PageFaultResponse MemoryManager::handle_page_fault(PageFault const& fault)
             return PageFaultResponse::ShouldCrash;
         auto* process = page_directory->process();
         VERIFY(process);
-        region = process->address_space().with([&](auto& space) -> Region* {
+        region = process->with_address_space_of_page_directory(*page_directory, [&](AddressSpace* space) -> Region* {
+            if (!space)
+                return nullptr;
             auto* region = find_user_region_from_vaddr(*space, fault.vaddr());
             if (!region)
                 return nullptr;
@@ -1396,61 +1396,109 @@ NonnullRefPtr<PhysicalRAMPage> MemoryManager::allocate_committed_physical_page(B
     return page.release_nonnull();
 }
 
-ErrorOr<NonnullRefPtr<PhysicalRAMPage>> MemoryManager::allocate_physical_page(ShouldZeroFill should_zero_fill, bool* did_purge, MemoryType memory_type_for_zero_fill)
+template<typename Callback>
+bool MemoryManager::reclaim_memory(Callback have_enough_memory)
 {
-    return m_global_data.with([&](auto& global_data) -> ErrorOr<NonnullRefPtr<PhysicalRAMPage>> {
-        auto page = find_free_physical_page(false, global_data);
-        bool purged_pages = false;
+    // This waits for other processors that change the mappings of the same pages, so the page directory's lock must not be held.
+    // Nor must we hold the global data lock while trying to free something up, since releasing a page takes that lock.
+    // Our caller may be holding the lock of a VMObject, so VMObjects that are locked are skipped instead of waiting for them.
+    bool success = false;
 
-        if (!page) {
-            // We didn't have a single free physical page. Let's try to free something up!
-            // First, we look for a purgeable VMObject in the volatile state.
-            for_each_vmobject([&](auto& vmobject) {
-                if (!vmobject.is_anonymous())
-                    return IterationDecision::Continue;
-                auto& anonymous_vmobject = static_cast<AnonymousVMObject&>(vmobject);
-                if (!anonymous_vmobject.is_purgeable() || !anonymous_vmobject.is_volatile())
-                    return IterationDecision::Continue;
-                if (auto purged_page_count = anonymous_vmobject.purge()) {
-                    dbgln("MM: Purge saved the day! Purged {} pages from AnonymousVMObject", purged_page_count);
-                    page = find_free_physical_page(false, global_data);
-                    purged_pages = true;
-                    VERIFY(page);
-                    return IterationDecision::Break;
-                }
-                return IterationDecision::Continue;
-            });
+    // First, we look for a purgeable VMObject in the volatile state.
+    for_each_vmobject([&](auto& vmobject) {
+        if (!vmobject.is_anonymous())
+            return IterationDecision::Continue;
+        auto& anonymous_vmobject = static_cast<AnonymousVMObject&>(vmobject);
+        if (!anonymous_vmobject.is_purgeable() || !anonymous_vmobject.is_volatile())
+            return IterationDecision::Continue;
+        if (auto purged_page_count = anonymous_vmobject.purge_if_unlocked()) {
+            dbgln("MM: Purge saved the day! Purged {} pages from AnonymousVMObject", purged_page_count);
+            success = have_enough_memory();
         }
-        if (!page) {
-            // Second, we look for a file-backed VMObject with clean pages.
-            for_each_vmobject([&](auto& vmobject) {
-                if (!vmobject.is_inode())
-                    return IterationDecision::Continue;
-                auto& inode_vmobject = static_cast<InodeVMObject&>(vmobject);
-                if (auto released_page_count = inode_vmobject.try_release_clean_pages(1)) {
-                    dbgln("MM: Clean inode release saved the day! Released {} pages from InodeVMObject", released_page_count);
-                    page = find_free_physical_page(false, global_data);
-                    VERIFY(page);
-                    return IterationDecision::Break;
-                }
-                return IterationDecision::Continue;
-            });
-        }
-        if (!page) {
-            dmesgln("MM: no physical pages available");
-            return ENOMEM;
-        }
-
-        if (should_zero_fill == ShouldZeroFill::Yes) {
-            auto* ptr = quickmap_page(*page, memory_type_for_zero_fill);
-            memset(ptr, 0, PAGE_SIZE);
-            unquickmap_page();
-        }
-
-        if (did_purge)
-            *did_purge = purged_pages;
-        return page.release_nonnull();
+        return success ? IterationDecision::Break : IterationDecision::Continue;
     });
+    if (success)
+        return true;
+
+    // Second, we look for a file-backed VMObject with clean pages.
+    for_each_vmobject([&](auto& vmobject) {
+        if (!vmobject.is_inode())
+            return IterationDecision::Continue;
+        auto& inode_vmobject = static_cast<InodeVMObject&>(vmobject);
+        // Unmapping pages is expensive, so release a few more than we need right now.
+        if (auto released_page_count = inode_vmobject.release_clean_pages_if_unlocked(64)) {
+            dbgln("MM: Clean inode release saved the day! Released {} pages from InodeVMObject", released_page_count);
+            success = have_enough_memory();
+        }
+        return success ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    return success;
+}
+
+void MemoryManager::prepare_for_allocating_page_tables(size_t count)
+{
+    auto have_enough_memory = [&] {
+        return m_global_data.with([&](auto& global_data) {
+            return global_data.system_memory_info.physical_pages_uncommitted + global_data.page_table_reserve >= count + page_table_reserve_target;
+        });
+    };
+    if (!have_enough_memory())
+        (void)reclaim_memory(have_enough_memory);
+}
+
+RefPtr<PhysicalRAMPage> MemoryManager::allocate_page_table()
+{
+    auto page = m_global_data.with([&](auto& global_data) -> RefPtr<PhysicalRAMPage> {
+        if (global_data.system_memory_info.physical_pages_uncommitted > 0)
+            return find_free_physical_page(false, global_data);
+        if (global_data.page_table_reserve == 0)
+            return nullptr;
+        --global_data.page_table_reserve;
+        return find_free_physical_page(true, global_data);
+    });
+    if (!page)
+        return nullptr;
+
+    InterruptDisabler disabler;
+    auto* ptr = quickmap_page(*page);
+    memset(ptr, 0, PAGE_SIZE);
+    unquickmap_page();
+    return page;
+}
+
+ErrorOr<NonnullRefPtr<PhysicalRAMPage>> MemoryManager::allocate_physical_page(ShouldZeroFill should_zero_fill, MemoryType memory_type_for_zero_fill)
+{
+    RefPtr<PhysicalRAMPage> page;
+    auto try_allocate = [&] {
+        m_global_data.with([&](auto& global_data) {
+            page = find_free_physical_page(false, global_data);
+
+            // Page tables are allocated when we can't reclaim any memory, so set a few pages aside for them.
+            auto& memory_info = global_data.system_memory_info;
+            if (global_data.page_table_reserve < page_table_reserve_target) {
+                auto new_pages = min(page_table_reserve_target - global_data.page_table_reserve, memory_info.physical_pages_uncommitted);
+                memory_info.physical_pages_uncommitted -= new_pages;
+                memory_info.physical_pages_committed += new_pages;
+                global_data.page_table_reserve += new_pages;
+            }
+        });
+        return !page.is_null();
+    };
+
+    // If we don't have a single free physical page, let's try to free something up!
+    if (!try_allocate() && !reclaim_memory(try_allocate)) {
+        dmesgln("MM: no physical pages available");
+        return ENOMEM;
+    }
+
+    if (should_zero_fill == ShouldZeroFill::Yes) {
+        InterruptDisabler disabler;
+        auto* ptr = quickmap_page(*page, memory_type_for_zero_fill);
+        memset(ptr, 0, PAGE_SIZE);
+        unquickmap_page();
+    }
+
+    return page.release_nonnull();
 }
 
 ErrorOr<Vector<NonnullRefPtr<PhysicalRAMPage>>> MemoryManager::allocate_contiguous_physical_pages(size_t size, MemoryType memory_type_for_zero_fill)

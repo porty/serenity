@@ -120,9 +120,10 @@ bool Thread::JoinBlocker::unblock(void* value, bool from_add_blocker)
     return true;
 }
 
-Thread::DeprecatedWaitQueueBlocker::DeprecatedWaitQueueBlocker(DeprecatedWaitQueue& wait_queue, StringView block_reason)
+Thread::DeprecatedWaitQueueBlocker::DeprecatedWaitQueueBlocker(DeprecatedWaitQueue& wait_queue, StringView block_reason, Interruptible interruptible)
     : m_wait_queue(wait_queue)
     , m_block_reason(block_reason)
+    , m_interruptible(interruptible)
 {
 }
 
@@ -147,22 +148,46 @@ bool Thread::DeprecatedWaitQueueBlocker::unblock()
 }
 
 Thread::FutexBlocker::FutexBlocker(FutexQueue& futex_queue, u32 bitset)
-    : m_futex_queue(futex_queue)
+    : m_queue(futex_queue)
     , m_bitset(bitset)
 {
 }
 
 bool Thread::FutexBlocker::setup_blocker()
 {
-    return add_to_blocker_set(m_futex_queue);
+    m_has_imminent_wait = false;
+    return add_to_blocker_set(*m_queue);
 }
 
-Thread::FutexBlocker::~FutexBlocker() = default;
+void Thread::FutexBlocker::finalize()
+{
+    // We can be moved to another queue at any time until we are removed. Our lock is being held while that's in progress.
+    // So if the queue changed, we have to remove ourselves from the new one as well.
+    auto current_queue = [this] {
+        SpinlockLocker lock(m_lock);
+        return m_queue;
+    };
+    for (auto queue = current_queue();;) {
+        queue->remove_blocker(*this);
+        auto new_queue = current_queue();
+        if (new_queue == queue)
+            break;
+        queue = move(new_queue);
+    }
+}
+
+Thread::FutexBlocker::~FutexBlocker()
+{
+    // A pending signal can make block_impl return before setup_blocker.
+    if (m_has_imminent_wait)
+        m_queue->cancel_imminent_wait();
+}
 
 void Thread::FutexBlocker::finish_requeue(FutexQueue& futex_queue)
 {
     VERIFY(m_lock.is_locked_by_current_processor());
     set_blocker_set_raw_locked(&futex_queue);
+    m_queue = futex_queue;
     // We can now release the lock
     m_lock.unlock(m_previous_interrupts_state);
 }

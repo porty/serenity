@@ -35,24 +35,6 @@ public:
         Cancelled
     };
 
-    class RequestWaitResult {
-        friend class AsyncDeviceRequest;
-
-    public:
-        RequestResult request_result() const { return m_request_result; }
-        Thread::BlockResult wait_result() const { return m_wait_result; }
-
-    private:
-        RequestWaitResult(RequestResult request_result, Thread::BlockResult wait_result)
-            : m_request_result(request_result)
-            , m_wait_result(wait_result)
-        {
-        }
-
-        RequestResult m_request_result;
-        Thread::BlockResult m_wait_result;
-    };
-
     virtual ~AsyncDeviceRequest();
 
     virtual StringView name() const = 0;
@@ -60,7 +42,9 @@ public:
 
     void add_sub_request(NonnullLockRefPtr<AsyncDeviceRequest>);
 
-    [[nodiscard]] RequestWaitResult wait(Duration* = nullptr);
+    // Waits until the request is completed, even if the thread gets a signal or is killed in the meantime.
+    // The device accesses the buffer until then, so the caller must not free or reuse it earlier.
+    RequestResult wait();
 
     void do_start(SpinlockLocker<Spinlock<LockRank::None>>&& requests_lock)
     {

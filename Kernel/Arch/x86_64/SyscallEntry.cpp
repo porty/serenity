@@ -57,9 +57,8 @@ extern "C" NO_SANITIZE_COVERAGE [[gnu::naked]] void syscall_entry()
         "    subq $" __STRINGIFY(TRAP_FRAME_SIZE - 8) ", %%rsp \n"
         "    movq %%rsp, %%rdi \n"
         "    call enter_trap_no_irq \n"
-        "    sti \n" // Now that we have registered our trap frame, it's safe to enable interrupts.
         "    movq %%rsp, %%rdi \n"
-        "    call syscall_handler \n"
+        "    call syscall_handler \n" // This enables interrupts, now that we have registered our trap frame.
 
         // We have to use iretq for sys$sigreturn, as signals would otherwise clobber rcx and r11 when using sysretq.
         "    cmpq %[sc_sigreturn], %%rbx \n"

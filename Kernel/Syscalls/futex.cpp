@@ -106,9 +106,7 @@ ErrorOr<FlatPtr> Process::sys$futex(Userspace<Syscall::SC_futex_params const*> u
 
     switch (cmd) {
     case FUTEX_WAIT:
-    case FUTEX_WAIT_BITSET:
-    case FUTEX_REQUEUE:
-    case FUTEX_CMP_REQUEUE: {
+    case FUTEX_WAIT_BITSET: {
         if (params.timeout) {
             auto timeout_time = TRY(copy_time_from_user(params.timeout));
             bool is_absolute = cmd != FUTEX_WAIT;
@@ -219,22 +217,25 @@ ErrorOr<FlatPtr> Process::sys$futex(Userspace<Syscall::SC_futex_params const*> u
         if (!futex_queue)
             return 0;
 
+        auto futex_key2 = TRY(get_futex_key(user_address2, shared));
+        if (Traits<GlobalFutexKey>::equals(futex_key, futex_key2))
+            return EINVAL;
+
+        // Looking up a queue takes the lock of the queue map, which must not be done while holding the lock of a queue.
+        // Reserve an imminent wait in the target queue, so that it can't be removed before we moved the waiters to it.
+        bool did_create;
         LockRefPtr<FutexQueue> target_futex_queue;
+        do {
+            did_create = false;
+            target_futex_queue = TRY(find_futex_queue(futex_key2, true, &did_create));
+        } while (!did_create && !target_futex_queue->queue_imminent_wait());
+
         bool is_empty = false;
         bool is_target_empty = false;
-        auto futex_key2 = TRY(get_futex_key(user_address2, shared));
-        auto woken_or_requeued = TRY(futex_queue->wake_n_requeue(
-            params.val, [&]() -> ErrorOr<FutexQueue*> {
-                // NOTE: futex_queue's lock is being held while this callback is called
-                // The reason we're doing this in a callback is that we don't want to always
-                // create a target queue, only if we actually have anything to move to it!
-                target_futex_queue = TRY(find_futex_queue(futex_key2, true));
-                return target_futex_queue.ptr();
-            },
-            params.val2, is_empty, is_target_empty));
+        auto woken_or_requeued = futex_queue->wake_n_requeue(params.val, *target_futex_queue, params.val2, is_empty, is_target_empty);
         if (is_empty)
             remove_futex_queue(futex_key);
-        if (is_target_empty && target_futex_queue)
+        if (is_target_empty)
             remove_futex_queue(futex_key2);
         return woken_or_requeued;
     };

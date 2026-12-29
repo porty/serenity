@@ -273,6 +273,54 @@ TEST_CASE(anonymous_cow_mmap_child_parent_race)
     }
 }
 
+TEST_CASE(fork_during_cow_page_faults)
+{
+    // This test case covers forking while multiple threads write to the same copy-on-write pages.
+    // This used to panic the kernel if a page became copy-on-write again while a thread was handling a page fault for it.
+
+    static constexpr size_t RACE_PAGE_COUNT = 64;
+    static constexpr size_t THREAD_COUNT = 4;
+    static constexpr size_t FORK_COUNT = 5000;
+
+    auto* mem = reinterpret_cast<u32 volatile*>(mmap(nullptr, RACE_PAGE_COUNT * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    VERIFY(mem != MAP_FAILED);
+
+    ScopeGuard guard = [mem] { munmap(const_cast<u32*>(mem), RACE_PAGE_COUNT * PAGE_SIZE); };
+
+    Atomic<bool> done { false };
+    Atomic<size_t> lost_writes { 0 };
+
+    Vector<NonnullRefPtr<Threading::Thread>> threads;
+    for (size_t thread_index = 0; thread_index < THREAD_COUNT; thread_index++) {
+        threads.append(Threading::Thread::construct([&, thread_index] {
+            for (u32 value = 0; !done.load(AK::memory_order_acquire); value++) {
+                for (size_t i = 0; i < RACE_PAGE_COUNT; i++) {
+                    auto& slot = mem[(i * PAGE_SIZE) / sizeof(u32) + thread_index];
+                    if (slot != value)
+                        lost_writes++;
+                    slot = value + 1;
+                }
+            }
+            return 0;
+        }));
+        threads.last()->start();
+    }
+
+    for (size_t i = 0; i < FORK_COUNT; i++) {
+        pid_t pid = fork();
+        VERIFY(pid != -1);
+        if (pid == 0)
+            _exit(0);
+        int status = 0;
+        VERIFY(waitpid(pid, &status, 0) == pid);
+    }
+
+    done.store(true, AK::memory_order_release);
+    for (auto& thread : threads)
+        MUST(thread->join());
+    EXPECT_EQ(lost_writes.load(), 0u);
+}
+
 TEST_CASE(inode_mmap_write_race)
 {
     // This test case covers write page faults to inode mmaps.

@@ -446,18 +446,15 @@ ErrorOr<void> Process::do_exec(NonnullRefPtr<OpenFileDescription> main_program_d
 
     auto last_part = path->view().find_last_split_view('/');
 
-    auto allocated_space = TRY(Memory::AddressSpace::try_create(*this, nullptr));
-    OwnPtr<Memory::AddressSpace> old_space;
-    auto& new_space = m_space.with([&](auto& space) -> Memory::AddressSpace& {
-        old_space = move(space);
-        space = move(allocated_space);
-        return *space;
-    });
+    // NOTE: Our other threads keep running in the current address space until we have loaded the new program,
+    //       so we can only replace it once they are gone.
+    OwnPtr<Memory::AddressSpace> allocated_space = TRY(Memory::AddressSpace::try_create(*this, nullptr));
+    auto& new_space = *allocated_space;
+    m_space.with([&](auto&) { m_space_being_loaded = &new_space; });
     ArmedScopeGuard space_guard([&]() {
-        // If we failed at any point from now on we have to revert back to the old address space
-        m_space.with([&](auto& space) {
-            space = old_space.release_nonnull();
-        });
+        // If we fail at any point from now on we have to revert back to the current address space
+        Memory::MemoryManager::enter_process_address_space(Process::current());
+        m_space.with([&](auto&) { m_space_being_loaded = nullptr; });
     });
 
     auto load_result = TRY(load(new_space, main_program_description, interpreter_description, main_program_header, minimum_stack_size));
@@ -514,8 +511,16 @@ ErrorOr<void> Process::do_exec(NonnullRefPtr<OpenFileDescription> main_program_d
         }
     }
 
+    TRY(kill_threads_except_self());
+
     // We commit to the new executable at this point. There is no turning back!
     space_guard.disarm();
+    OwnPtr<Memory::AddressSpace> old_space;
+    m_space.with([&](auto& space) {
+        old_space = move(space);
+        space = move(allocated_space);
+        m_space_being_loaded = nullptr;
+    });
 
     // Prevent other processes from attaching to us with ptrace while we're doing this.
     MutexLocker ptrace_locker(ptrace_lock());
@@ -523,8 +528,6 @@ ErrorOr<void> Process::do_exec(NonnullRefPtr<OpenFileDescription> main_program_d
     // Disable profiling temporarily in case it's running on this process.
     auto was_profiling = m_profiling;
     TemporaryChange profiling_disabler(m_profiling, false);
-
-    kill_threads_except_self();
 
     with_mutable_protected_data([&](auto& protected_data) {
         protected_data.credentials = move(new_credentials);
@@ -653,8 +656,8 @@ ErrorOr<void> Process::do_exec(NonnullRefPtr<OpenFileDescription> main_program_d
 
         protected_data.signal_trampoline = signal_trampoline_region->vaddr();
 
-        // FIXME: PID/TID ISSUE
-        protected_data.pid = new_main_thread->tid().value();
+        // The process keeps its PID, and its only remaining thread becomes the main thread, which has the same ID.
+        new_main_thread->m_tid = protected_data.pid.value();
     });
 
     new_main_thread->reset_fpu_state();

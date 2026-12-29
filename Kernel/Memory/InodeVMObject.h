@@ -26,7 +26,7 @@ public:
     void set_page_dirty(size_t page_index, bool is_dirty);
 
     int release_all_clean_pages();
-    int try_release_clean_pages(int page_amount);
+    int release_clean_pages_if_unlocked(int page_amount);
 
     u32 writable_mappings() const;
 
@@ -40,8 +40,12 @@ protected:
 
     virtual bool is_inode() const final { return true; }
 
+    int release_clean_pages_locked(int page_amount);
+
     NonnullRefPtr<Inode> const m_inode;
     Bitmap m_dirty_pages;
+    // While this is set, clean pages may still have to be written to the inode, so they can't be released. Protected by m_lock.
+    bool m_writeback_in_progress { false };
 };
 
 }

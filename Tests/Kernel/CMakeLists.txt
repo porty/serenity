@@ -52,6 +52,9 @@ set(LIBTEST_BASED_SOURCES
     TestPtrace.cpp
     TestKernelAlarm.cpp
     TestKernelFilePermissions.cpp
+    TestDiskReadWithSignals.cpp
+    TestExecWithThreads.cpp
+    TestFutexRequeue.cpp
     TestKernelPledge.cpp
     TestKernelUnveil.cpp
     TestLoopDevice.cpp
@@ -64,6 +67,7 @@ set(LIBTEST_BASED_SOURCES
     TestSigHandler.cpp
     TestSignalDispatch.cpp
     TestSignalMask.cpp
+    TestThreadExit.cpp
     TestStressSignals.cpp
     TestSymlink.cpp
     TestLocalSocket.cpp

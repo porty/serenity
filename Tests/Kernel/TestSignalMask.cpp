@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Atomic.h>
 #include <LibTest/TestCase.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static pid_t fork_child_blocking_all_signals()
@@ -213,4 +215,77 @@ TEST_CASE(process_signals_are_not_lost_when_threads_block_them_or_exit)
         change_sigusr1_mask(SIG_BLOCK);
     }
     change_sigusr1_mask(SIG_UNBLOCK);
+}
+
+TEST_CASE(signal_reaches_a_thread_spinning_in_userspace)
+{
+    pid_t child = fork();
+    VERIFY(child != -1);
+    if (child == 0) {
+        static Atomic<bool> delivered { false };
+        signal(SIGUSR1, [](int) { delivered.store(true); });
+        pthread_t spinner;
+        VERIFY(pthread_create(&spinner, nullptr, [](void*) -> void* {
+            while (!delivered.load()) {
+            }
+            for (;;)
+                pause();
+        }, nullptr) == 0);
+
+        // Let the receiver enter its loop, then keep both CPUs busy. Sleeping
+        // after the send could cause the context switch that hides this bug.
+        usleep(300'000);
+        VERIFY(pthread_kill(spinner, SIGUSR1) == 0);
+        auto now = [] {
+            timespec ts {};
+            VERIFY(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+            return ts.tv_sec * 1000 + ts.tv_nsec / 1'000'000;
+        };
+        auto deadline = now() + 200;
+        while (!delivered.load() && now() < deadline) {
+        }
+        _exit(delivered.load() ? 0 : 1);
+    }
+    int status = 0;
+    VERIFY(waitpid(child, &status, 0) == child);
+    EXPECT(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST_CASE(signal_stays_blocked_if_it_arrives_while_blocking_it)
+{
+    static Atomic<unsigned> s_count;
+    signal(SIGUSR1, [](int) { s_count.fetch_add(1); });
+
+    pid_t receiver = getpid();
+    pid_t sender = fork();
+    VERIFY(sender != -1);
+    if (sender == 0) {
+        while (kill(receiver, SIGUSR1) == 0) {
+        }
+        _exit(0);
+    }
+
+    unsigned unblocked = 0;
+    unsigned handled_while_blocked = 0;
+    time_t end = time(nullptr) + 5;
+    while (time(nullptr) < end) {
+        change_sigusr1_mask(SIG_BLOCK);
+        auto count = s_count.load();
+        sigset_t set;
+        pthread_sigmask(SIG_SETMASK, nullptr, &set);
+        if (!sigismember(&set, SIGUSR1))
+            ++unblocked;
+        if (s_count.load() != count)
+            ++handled_while_blocked;
+        change_sigusr1_mask(SIG_UNBLOCK);
+    }
+    change_sigusr1_mask(SIG_BLOCK);
+    EXPECT_EQ(kill(sender, SIGKILL), 0);
+    EXPECT_EQ(waitpid(sender, nullptr, 0), sender);
+    change_sigusr1_mask(SIG_UNBLOCK);
+
+    EXPECT(s_count.load() > 0);
+    EXPECT_EQ(unblocked, 0u);
+    EXPECT_EQ(handled_while_blocked, 0u);
 }
