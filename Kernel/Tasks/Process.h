@@ -654,14 +654,19 @@ public:
     auto with_address_space_without_page_faults_in_range(Memory::VirtualRange const& range, Callback callback)
     {
         using ResultType = decltype(callback(declval<OwnPtr<Memory::AddressSpace>&>()));
+        Vector<Memory::AddressSpace::InodeMapping, 4> inode_mappings;
         for (;;) {
             auto result = address_space().with([&](auto& space) -> Optional<ResultType> {
                 if (space->has_page_faults_in_progress(range))
                     return {};
+                if (auto collect_result = space->collect_inode_mappings(range, inode_mappings); collect_result.is_error())
+                    return ResultType { collect_result.release_error() };
                 return callback(space);
             });
-            if (result.has_value())
+            if (result.has_value()) {
+                Memory::AddressSpace::release_inode_mappings(inode_mappings);
                 return result.release_value();
+            }
             // Sleep instead of just yielding, as the other thread may have a lower priority than this one.
             // A pending signal must not interrupt this, or we would spin without letting that thread run.
             auto* current_thread = Thread::current();

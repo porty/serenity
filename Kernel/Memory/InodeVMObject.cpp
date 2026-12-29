@@ -68,6 +68,8 @@ int InodeVMObject::release_all_clean_pages()
 int InodeVMObject::try_release_clean_pages(int page_amount)
 {
     SpinlockLocker locker(m_lock);
+    if (m_writeback_in_progress)
+        return 0;
 
     int count = 0;
     for (size_t i = 0; i < page_count() && count < page_amount; ++i) {

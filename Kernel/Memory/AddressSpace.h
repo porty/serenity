@@ -14,6 +14,7 @@
 #include <Kernel/Library/LockWeakPtr.h>
 #include <Kernel/Locking/SpinlockProtected.h>
 #include <Kernel/Memory/AllocationStrategy.h>
+#include <Kernel/Memory/InodeVMObject.h>
 #include <Kernel/Memory/Region.h>
 #include <Kernel/Memory/RegionTree.h>
 #include <Kernel/UnixTypes.h>
@@ -40,6 +41,17 @@ public:
     ErrorOr<Region*> allocate_region(RandomizeVirtualAddress, VirtualAddress requested_address, size_t requested_size, size_t requested_alignment, StringView name, int prot = PROT_READ | PROT_WRITE, AllocationStrategy strategy = AllocationStrategy::Reserve);
     void deallocate_region(Region& region);
     NonnullOwnPtr<Region> take_region(Region& region);
+    OwnPtr<Region> take_first_region();
+
+    struct InodeMapping {
+        NonnullLockRefPtr<InodeVMObject> vmobject;
+        bool needs_writeback { false };
+    };
+    // Dropping the last reference to an InodeVMObject and writing back its dirty pages can both block,
+    // so neither may happen while the address space is locked. Collect a reference to all of them before
+    // removing regions, and release those references after unlocking the address space.
+    ErrorOr<void> collect_inode_mappings(VirtualRange const&, Vector<InodeMapping, 4>&);
+    static void release_inode_mappings(Vector<InodeMapping, 4>&);
 
     ErrorOr<Region*> try_allocate_split_region(Region const& source_region, VirtualRange const&, size_t offset_in_vmobject);
     ErrorOr<Vector<Region*, 2>> try_split_region_around_range(Region const& source_region, VirtualRange const&);
@@ -53,7 +65,7 @@ public:
     bool enforces_syscall_regions() const { return m_enforces_syscall_regions.was_set(); }
     void set_enforces_syscall_regions() { m_enforces_syscall_regions.set(); }
 
-    void remove_all_regions(Badge<Process>);
+    void unmap_all_regions(Badge<Process>);
 
     ErrorOr<size_t> amount_clean_inode() const;
     size_t amount_dirty_private() const;

@@ -57,11 +57,25 @@ Region::Region(VirtualRange const& range, NonnullLockRefPtr<VMObject> vmobject, 
     m_vmobject->add_region(*this);
 }
 
+bool Region::may_have_dirtied_inode_pages() const
+{
+    // The region might have been writable earlier, if the file was opened for writing.
+    return vmobject().is_shared_inode() && (is_writable() || mmapped_from_writable());
+}
+
+void Region::destroy(NonnullOwnPtr<Region> region)
+{
+    VERIFY(!Processor::in_critical());
+
+    NonnullLockRefPtr<VMObject> vmobject = region->vmobject();
+    bool needs_writeback = region->may_have_dirtied_inode_pages();
+    delete region.leak_ptr();
+    if (needs_writeback)
+        (void)static_cast<SharedInodeVMObject&>(*vmobject).sync_before_destroying();
+}
+
 Region::~Region()
 {
-    if (is_writable() && vmobject().is_shared_inode())
-        (void)static_cast<SharedInodeVMObject&>(vmobject()).sync_before_destroying();
-
     m_vmobject->remove_region(*this);
 
     if (m_page_directory) {

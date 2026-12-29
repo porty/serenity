@@ -518,7 +518,15 @@ ErrorOr<FlatPtr> Process::sys$msync(Userspace<void*> address, size_t size, int f
     // Note: This is not specified
     auto rounded_size = TRY(Memory::page_round_up(size));
 
-    return address_space().with([&](auto& space) -> ErrorOr<FlatPtr> {
+    struct RangeToSync {
+        NonnullLockRefPtr<Memory::SharedInodeVMObject> vmobject;
+        off_t first_page;
+        size_t page_count;
+    };
+    // Writing the pages back can block, so we can't do that while holding the address space spinlock.
+    Vector<RangeToSync, 4> ranges_to_sync;
+
+    TRY(address_space().with([&](auto& space) -> ErrorOr<void> {
         auto regions = TRY(space->find_regions_intersecting(Memory::VirtualRange { address.vaddr(), rounded_size }));
         // All regions from address up to address+size shall be mapped
         if (regions.is_empty())
@@ -541,16 +549,22 @@ ErrorOr<FlatPtr> Process::sys$msync(Userspace<void*> address, size_t size, int f
             if (!vmobject.is_shared_inode())
                 continue;
 
-            off_t offset = region->offset_in_vmobject() + address.ptr() - region->range().base().get();
+            auto intersection = region->range().intersect(range_to_sync);
+            off_t offset = region->offset_in_vmobject() + (intersection.base().get() - region->range().base().get());
 
             auto& inode_vmobject = static_cast<Memory::SharedInodeVMObject&>(vmobject);
-            // FIXME: If multiple regions belong to the same vmobject we might want to coalesce these writes
-            // FIXME: Handle MS_ASYNC
-            TRY(inode_vmobject.sync(offset / PAGE_SIZE, rounded_size / PAGE_SIZE));
-            // FIXME: Handle MS_INVALIDATE
+            TRY(ranges_to_sync.try_append({ inode_vmobject, static_cast<off_t>(offset / PAGE_SIZE), intersection.size() / PAGE_SIZE }));
         }
-        return 0;
-    });
+        return {};
+    }));
+
+    for (auto& range : ranges_to_sync) {
+        // FIXME: If multiple regions belong to the same vmobject we might want to coalesce these writes
+        // FIXME: Handle MS_ASYNC
+        TRY(range.vmobject->sync(range.first_page, range.page_count));
+        // FIXME: Handle MS_INVALIDATE
+    }
+    return 0;
 }
 
 }

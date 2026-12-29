@@ -111,6 +111,8 @@ Thread::BlockResult Thread::block_impl(BlockTimeout const& timeout, Blocker& blo
 {
     VERIFY(!Processor::current_in_irq());
     VERIFY(this == Thread::current());
+    // We may resume on a different processor, so we must not hold any spinlocks here.
+    VERIFY(Processor::in_critical() == 0);
     ScopedCritical critical;
 
     SpinlockLocker scheduler_lock(g_scheduler_lock);
@@ -225,6 +227,9 @@ void Thread::block(Kernel::Mutex& lock, SpinlockLocker<Spinlock<LockRank::None>>
 {
     VERIFY(!Processor::current_in_irq());
     VERIFY(this == Thread::current());
+    // We may resume on a different processor, so we must not hold any spinlocks here, except for the one protecting the mutex, which we release below.
+    // The critical section block_impl() is in while it relocks the big lock is fine, since it doesn't belong to a spinlock.
+    VERIFY(Processor::in_critical() == 1 || (Processor::in_critical() == 2 && &lock == &process().big_lock()));
     ScopedCritical critical;
 
     SpinlockLocker scheduler_lock(g_scheduler_lock);

@@ -19,6 +19,7 @@ public:
     static ErrorOr<NonnullLockRefPtr<SharedInodeVMObject>> try_create_with_inode_and_range(Inode&, u64 offset, size_t range_size);
     virtual ErrorOr<NonnullLockRefPtr<VMObject>> try_clone() override;
 
+    // These write to the inode, so they can block and must not be called while holding a spinlock.
     ErrorOr<void> sync(off_t offset_in_pages, size_t pages);
     ErrorOr<void> sync_before_destroying();
 
@@ -33,6 +34,9 @@ private:
     SharedInodeVMObject& operator=(SharedInodeVMObject const&) = delete;
 
     ErrorOr<void> sync_impl(off_t offset_in_pages, size_t pages, bool should_remap);
+
+    // Serializes writeback, so that an older copy of a page can't overwrite a newer one.
+    Mutex m_writeback_lock { "SharedInodeVMObject writeback"sv };
 };
 
 }

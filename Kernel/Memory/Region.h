@@ -59,6 +59,11 @@ public:
 
     ~Region();
 
+    // Destroys a region that has already been removed from its address space, and writes dirty pages of shared file mappings back
+    // to the inode. This can block, so it must not be called while holding a spinlock.
+    static void destroy(NonnullOwnPtr<Region>);
+    bool may_have_dirtied_inode_pages() const;
+
     [[nodiscard]] VirtualRange const& range() const { return m_range; }
     [[nodiscard]] VirtualAddress vaddr() const { return m_range.base(); }
     [[nodiscard]] size_t size() const { return m_range.size(); }

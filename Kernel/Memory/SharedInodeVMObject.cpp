@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <Kernel/FileSystem/Inode.h>
+#include <Kernel/Interrupts/InterruptDisabler.h>
+#include <Kernel/Locking/Mutex.h>
 #include <Kernel/Locking/Spinlock.h>
 #include <Kernel/Memory/SharedInodeVMObject.h>
+#include <Kernel/Tasks/Thread.h>
 
 namespace Kernel::Memory {
 
@@ -61,37 +65,66 @@ ErrorOr<void> SharedInodeVMObject::sync_before_destroying()
 
 ErrorOr<void> SharedInodeVMObject::sync_impl(off_t offset_in_pages, size_t pages, bool should_remap)
 {
-    SpinlockLocker locker(m_lock);
+    // Writing to the inode can block. Holding a spinlock while doing that would let us resume on a different processor than the one
+    // that owns the lock, and make other processors spin on it with interrupts disabled until the write is done.
+    VERIFY(!Processor::in_critical());
 
-    size_t highest_page_to_flush = min(page_count(), offset_in_pages + pages);
+    // A signal must not interrupt the write, since the pages would never make it to the inode if their last mapping is going away.
+    auto* current_thread = Thread::current();
+    bool was_handling_page_fault = current_thread->is_handling_page_fault();
+    current_thread->set_handling_page_fault(true);
+    ScopeGuard restore_handling_page_fault = [&] { current_thread->set_handling_page_fault(was_handling_page_fault); };
 
-    AK::Vector<size_t> pages_to_flush = {};
-    TRY(pages_to_flush.try_ensure_capacity(highest_page_to_flush - offset_in_pages));
+    MutexLocker writeback_locker(m_writeback_lock);
 
-    for (size_t page_index = offset_in_pages; page_index < highest_page_to_flush; ++page_index) {
-        auto& physical_page = m_physical_pages[page_index];
-        if (physical_page && is_page_dirty(page_index))
-            TRY(pages_to_flush.try_append(page_index));
+    struct PageToFlush {
+        size_t index;
+        NonnullRefPtr<PhysicalRAMPage> page;
+    };
+    Vector<PageToFlush> pages_to_flush;
+
+    {
+        SpinlockLocker locker(m_lock);
+
+        size_t highest_page_to_flush = min(page_count(), offset_in_pages + pages);
+        for (size_t page_index = offset_in_pages; page_index < highest_page_to_flush; ++page_index) {
+            auto& physical_page = m_physical_pages[page_index];
+            if (physical_page && is_page_dirty(page_index))
+                TRY(pages_to_flush.try_append({ page_index, *physical_page }));
+        }
+
+        if (pages_to_flush.is_empty())
+            return {};
+
+        // Mark pages as clean and remap regions before writing the pages to disk.
+        // This makes the pages read-only, so any write that we might miss marks the page as dirty again.
+        if (should_remap) {
+            for (auto const& page_to_flush : pages_to_flush)
+                set_page_dirty(page_to_flush.index, false);
+            remap_regions_locked();
+        }
+
+        m_writeback_in_progress = true;
     }
 
-    if (pages_to_flush.size() == 0)
-        return {};
+    size_t flushed_page_count = 0;
+    ScopeGuard finish_writeback = [&] {
+        SpinlockLocker locker(m_lock);
+        m_writeback_in_progress = false;
+        // Try the pages that we couldn't write again next time.
+        for (size_t i = flushed_page_count; i < pages_to_flush.size(); ++i)
+            set_page_dirty(pages_to_flush[i].index, true);
+    };
 
-    // Mark pages as clean and remap regions before writing the pages to disk.
-    // This makes the pages read-only while we are flushing them to disk. Any writes will page-fault and block until we release the lock.
-    if (should_remap) {
-        for (auto it = pages_to_flush.begin(); it != pages_to_flush.end(); ++it)
-            set_page_dirty(*it, false);
-        remap_regions_locked();
-    }
-
-    for (auto it = pages_to_flush.begin(); it != pages_to_flush.end(); ++it) {
-        size_t page_index = *it;
-        auto& physical_page = m_physical_pages[page_index];
+    for (auto const& page_to_flush : pages_to_flush) {
         u8 page_buffer[PAGE_SIZE];
 
-        MM.copy_physical_page(*physical_page, page_buffer);
-        TRY(m_inode->write_bytes(page_index * PAGE_SIZE, PAGE_SIZE, UserOrKernelBuffer::for_kernel_buffer(page_buffer), nullptr));
+        {
+            InterruptDisabler disabler;
+            MM.copy_physical_page(*page_to_flush.page, page_buffer);
+        }
+        TRY(m_inode->write_bytes(page_to_flush.index * PAGE_SIZE, PAGE_SIZE, UserOrKernelBuffer::for_kernel_buffer(page_buffer), nullptr));
+        ++flushed_page_count;
     }
 
     return {};

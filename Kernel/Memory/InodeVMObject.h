@@ -42,6 +42,8 @@ protected:
 
     NonnullRefPtr<Inode> const m_inode;
     Bitmap m_dirty_pages;
+    // While this is set, clean pages may still have to be written to the inode, so they can't be released. Protected by m_lock.
+    bool m_writeback_in_progress { false };
 };
 
 }

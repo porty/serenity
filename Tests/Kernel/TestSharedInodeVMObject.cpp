@@ -12,7 +12,82 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+TEST_CASE(writeback_while_other_processes_use_the_mapping)
+{
+    // Unmapping a shared file mapping, exiting with one, and msync() write dirty pages back to the file, which can block.
+    // The kernel used to hold spinlocks while doing that. With multiple processors, this either crashed the kernel or
+    // deadlocked it as soon as another processor needed the same mapping.
+    static constexpr size_t PAGE_COUNT = 64;
+    static constexpr size_t PROCESS_COUNT = 4;
+    static constexpr size_t ITERATIONS = 60;
+    static constexpr size_t FILE_SIZE = PAGE_COUNT * PAGE_SIZE;
+
+    char path[] = "/home/anon/writeback-test.XXXXXX";
+    int fd = mkstemp(path);
+    VERIFY(fd >= 0);
+    VERIFY(unlink(path) == 0);
+    VERIFY(ftruncate(fd, FILE_SIZE) == 0);
+
+    auto map_file = [&] {
+        auto* mapping = static_cast<u32*>(mmap(nullptr, FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        VERIFY(mapping != MAP_FAILED);
+        return mapping;
+    };
+    // Every process owns one slot in each page.
+    auto slot = [](size_t page, size_t process) { return page * PAGE_SIZE / sizeof(u32) + process; };
+
+    pid_t children[PROCESS_COUNT];
+    for (size_t process = 0; process < PROCESS_COUNT; ++process) {
+        children[process] = fork();
+        VERIFY(children[process] != -1);
+        if (children[process] != 0)
+            continue;
+        for (u32 iteration = 1; iteration <= ITERATIONS; ++iteration) {
+            // Alternate between unmapping, syncing first, and exiting with the file still mapped.
+            pid_t grandchild = iteration % 3 == 0 ? fork() : 0;
+            if (grandchild == 0) {
+                auto* mapping = map_file();
+                for (size_t page = 0; page < PAGE_COUNT; ++page)
+                    mapping[slot(page, process)] = iteration;
+                if (iteration % 3 == 0)
+                    _exit(0);
+                if (iteration % 3 == 1 && msync(mapping, FILE_SIZE, MS_SYNC) != 0)
+                    _exit(1);
+                if (munmap(mapping, FILE_SIZE) != 0)
+                    _exit(1);
+            } else {
+                int status = 0;
+                if (grandchild == -1 || waitpid(grandchild, &status, 0) != grandchild || status != 0)
+                    _exit(1);
+            }
+        }
+        _exit(0);
+    }
+
+    for (auto child : children) {
+        int status = 0;
+        VERIFY(waitpid(child, &status, 0) == child);
+        EXPECT_EQ(status, 0);
+    }
+
+    auto* mapping = map_file();
+    for (size_t page = 0; page < PAGE_COUNT; ++page) {
+        for (size_t process = 0; process < PROCESS_COUNT; ++process)
+            EXPECT_EQ(mapping[slot(page, process)], ITERATIONS);
+    }
+    EXPECT_EQ(msync(mapping, FILE_SIZE, MS_SYNC), 0);
+    for (size_t page = 0; page < PAGE_COUNT; ++page) {
+        u32 values[PROCESS_COUNT] {};
+        EXPECT_EQ(pread(fd, values, sizeof(values), page * PAGE_SIZE), static_cast<ssize_t>(sizeof(values)));
+        for (auto value : values)
+            EXPECT_EQ(value, ITERATIONS);
+    }
+    EXPECT_EQ(munmap(mapping, FILE_SIZE), 0);
+    EXPECT_EQ(close(fd), 0);
+}
 
 static u8* first_mmap = nullptr;
 static u8* second_mmap = nullptr;

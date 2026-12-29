@@ -987,7 +987,14 @@ void Process::finalize()
         }
     }
 
-    m_space.with([](auto& space) { space->remove_all_regions({}); });
+    m_space.with([](auto& space) { space->unmap_all_regions({}); });
+    // Destroying a region can block, so we can't do that while holding the address space spinlock.
+    for (;;) {
+        auto region = m_space.with([](auto& space) { return space->take_first_region(); });
+        if (!region)
+            break;
+        Memory::Region::destroy(region.release_nonnull());
+    }
 
     VERIFY(ref_count() > 0);
     // WaitBlockerSet::finalize will be in charge of dropping the last

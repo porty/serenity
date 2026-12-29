@@ -455,7 +455,9 @@ ErrorOr<void> Process::do_exec(NonnullRefPtr<OpenFileDescription> main_program_d
     });
     ArmedScopeGuard space_guard([&]() {
         // If we failed at any point from now on we have to revert back to the old address space
+        OwnPtr<Memory::AddressSpace> failed_space;
         m_space.with([&](auto& space) {
+            failed_space = move(space);
             space = old_space.release_nonnull();
         });
     });
