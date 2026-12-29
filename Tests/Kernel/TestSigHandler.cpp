@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Platform.h>
 #include <LibTest/TestCase.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -76,3 +78,90 @@ TEST_CASE(handlers_after_exec)
         EXPECT_EQ(WEXITSTATUS(exit_status), 0);
     }
 }
+
+#if ARCH(X86_64)
+static u32 volatile s_signals_handled = 0;
+
+static void clobber_xmm_registers(int)
+{
+    asm volatile(
+        "pcmpeqd %%xmm0, %%xmm0\n"
+        "pcmpeqd %%xmm15, %%xmm15\n" ::: "xmm0", "xmm15");
+    s_signals_handled = s_signals_handled + 1;
+}
+
+// Keeps known values in the XMM registers until a signal arrives, and returns whether they are intact afterwards.
+static bool xmm_registers_survive_signal()
+{
+    u64 const expected[2] = { 0x0123456789abcdef, 0xfedcba9876543210 };
+    u64 xmm0 = 0;
+    u64 xmm15 = 0;
+    u32 signals_handled_before = s_signals_handled;
+
+    asm volatile(
+        "movq %[expected0], %%xmm0\n"
+        "movq %[expected1], %%xmm15\n"
+        "1:\n"
+        "pause\n"
+        "cmpl %[before], %[handled]\n"
+        "je 1b\n"
+        "movq %%xmm0, %[xmm0]\n"
+        "movq %%xmm15, %[xmm15]\n"
+        : [xmm0] "=m"(xmm0), [xmm15] "=m"(xmm15)
+        : [expected0] "m"(expected[0]), [expected1] "m"(expected[1]), [before] "r"(signals_handled_before), [handled] "m"(s_signals_handled)
+        : "cc", "memory", "xmm0", "xmm15");
+
+    return xmm0 == expected[0] && xmm15 == expected[1];
+}
+
+TEST_CASE(fpu_state_is_preserved)
+{
+    struct sigaction new_action {
+        { clobber_xmm_registers }, 0, 0
+    };
+    EXPECT_EQ(sigaction(SIGUSR2, &new_action, nullptr), 0);
+
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        // Keep sending signals until the parent kills us.
+        while (kill(parent, SIGUSR2) == 0)
+            usleep(1000);
+        _exit(0);
+    }
+
+    for (size_t i = 0; i < 100; ++i) {
+        if (!xmm_registers_survive_signal()) {
+            FAIL("XMM registers were clobbered by a signal handler");
+            break;
+        }
+    }
+
+    EXPECT_EQ(kill(child, SIGKILL), 0);
+    EXPECT_EQ(waitpid(child, nullptr, 0), child);
+}
+
+static void corrupt_saved_fpu_state(int, siginfo_t* info, void*)
+{
+    // The kernel places the FPU state directly below the signal info.
+    // This also covers reserved bits in MXCSR and the XSAVE header.
+    static constexpr size_t FPU_STATE_SIZE = 832;
+    memset(reinterpret_cast<u8*>(info) - FPU_STATE_SIZE, 0xff, FPU_STATE_SIZE);
+}
+
+TEST_CASE(invalid_fpu_state_does_not_crash_the_kernel)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction new_action = {};
+        new_action.sa_sigaction = corrupt_saved_fpu_state;
+        new_action.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR2, &new_action, nullptr);
+        kill(getpid(), SIGUSR2);
+        // The unmasked FPU exceptions from the corrupted state may kill us, which is fine.
+        _exit(0);
+    }
+    int status = 0;
+    EXPECT_EQ(waitpid(pid, &status, 0), pid);
+}
+#endif

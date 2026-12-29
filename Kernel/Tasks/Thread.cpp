@@ -1129,6 +1129,8 @@ DispatchSignalResult Thread::dispatch_signal(u8 signal, Optional<SignalFaultInfo
         VERIFY(stack % 16 == 0);
 
         // Save the FPU/SSE state
+        // NOTE: m_fpu_state is only updated on context switches, so we have to store the current register contents first.
+        Processor::store_fpu_state(fpu_state());
         TRY(copy_value_on_user_stack(stack, fpu_state()));
 
         TRY(push_value_on_user_stack(stack, pointer_to_ucontext));

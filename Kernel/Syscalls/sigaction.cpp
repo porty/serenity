@@ -74,6 +74,22 @@ ErrorOr<FlatPtr> Process::sys$sigaction(int signum, Userspace<sigaction const*> 
     return 0;
 }
 
+#if ARCH(X86_64)
+// Loading an FPU state with reserved bits set raises a #GP, so we have to clear them in any state coming from userspace.
+static void sanitize_fpu_state(FPUState& state)
+{
+    // "If the MXCSR_MASK field is 00000000H, then the MXCSR_MASK value is the default value of 0000FFBFH."
+    u32 mxcsr_mask = Processor::clean_fpu_state().legacy_region.MXCSR_mask;
+    if (mxcsr_mask == 0)
+        mxcsr_mask = 0xffbf;
+    state.legacy_region.MXCSR = bit_cast<AK::MXCSR>(bit_cast<u32>(AK::MXCSR { state.legacy_region.MXCSR }) & mxcsr_mask);
+
+    auto user_components = state.xsave_header.xstate_bv;
+    state.xsave_header = {};
+    state.xsave_header.xstate_bv = user_components & (SIMD::StateComponent::X87 | SIMD::StateComponent::SSE | SIMD::StateComponent::AVX);
+}
+#endif
+
 ErrorOr<FlatPtr> Process::sys$sigreturn(RegisterState& registers)
 {
     VERIFY_NO_PROCESS_BIG_LOCK(this);
@@ -89,7 +105,15 @@ ErrorOr<FlatPtr> Process::sys$sigreturn(RegisterState& registers)
     // FIXME: The stack alignment is off by 8 bytes here, figure this out and remove this excessively aligned object.
     alignas(alignof(FPUState) * 2) FPUState data {};
     TRY(copy_from_user(&data, bit_cast<FPUState const*>(stack_ptr)));
-    Thread::current()->fpu_state() = data;
+#if ARCH(X86_64)
+    sanitize_fpu_state(data);
+#endif
+    {
+        // A context switch in between would overwrite the restored state with the current register contents.
+        InterruptDisabler disabler;
+        Thread::current()->fpu_state() = data;
+        Processor::load_fpu_state(Thread::current()->fpu_state());
+    }
     stack_ptr += sizeof(FPUState);
 
     stack_ptr += sizeof(siginfo); // We don't need this here.
