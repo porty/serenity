@@ -660,7 +660,12 @@ public:
             if (result.has_value())
                 return result.release_value();
             // Sleep instead of just yielding, as the other thread may have a lower priority than this one.
-            (void)Thread::current()->sleep(Duration::from_milliseconds(1));
+            // A pending signal must not interrupt this, or we would spin without letting that thread run.
+            auto* current_thread = Thread::current();
+            bool was_handling_page_fault = current_thread->is_handling_page_fault();
+            current_thread->set_handling_page_fault(true);
+            (void)current_thread->sleep(Duration::from_milliseconds(1));
+            current_thread->set_handling_page_fault(was_handling_page_fault);
         }
     }
 
