@@ -131,8 +131,7 @@ TEST_CASE(tcp_bind_connect)
 
     // Hacky check to make sure there are no registered TCP sockets, if the sockets were closed properly, there should
     // be none left, but if the early-bind caused a desync in sockets_by_tuple a UAF'd socket will be left in there.
-    // NOTE: We have to give it multiple tries since the TimedWait stage during socket close means the socket might not
-    // close immediately after our close(2) call.
+    // NOTE: We have to give it multiple tries since the closing handshake may still be running after our close(2) call.
     static constexpr u32 max_tries = 2000;
     for (u32 i = 0; i < max_tries; ++i) {
         auto file = MUST(Core::File::open("/sys/kernel/net/tcp"sv, Core::File::OpenMode::Read));
@@ -142,7 +141,8 @@ TEST_CASE(tcp_bind_connect)
         u32 leaked_sockets = 0;
         for (auto const& entry : json.as_array().values()) {
             auto const& object = entry.as_object();
-            if (object.get_i64("origin_pid"sv) == getpid())
+            // The side that closes first legitimately stays in TimeWait for two minutes.
+            if (object.get_i64("origin_pid"sv) == getpid() && object.get_byte_string("state"sv) != "TimeWait"sv)
                 leaked_sockets++;
         }
 
