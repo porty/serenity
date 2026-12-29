@@ -128,7 +128,7 @@ ErrorOr<Memory::VirtualRange> Process::remap_range_as_stack(FlatPtr address, siz
     if (!is_user_range(range_to_remap))
         return EFAULT;
 
-    return address_space().with([&](auto& space) -> ErrorOr<Memory::VirtualRange> {
+    return with_address_space_without_page_faults_in_range(range_to_remap, [&](auto& space) -> ErrorOr<Memory::VirtualRange> {
         if (auto* whole_region = space->find_region_from_range(range_to_remap)) {
             if (!whole_region->is_mmap())
                 return EPERM;

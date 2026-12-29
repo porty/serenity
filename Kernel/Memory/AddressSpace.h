@@ -48,6 +48,7 @@ public:
     Region* find_region_containing(VirtualRange const&);
 
     ErrorOr<Vector<Region*, 4>> find_regions_intersecting(VirtualRange const&);
+    bool has_page_faults_in_progress(VirtualRange const&);
 
     bool enforces_syscall_regions() const { return m_enforces_syscall_regions.was_set(); }
     void set_enforces_syscall_regions() { m_enforces_syscall_regions.set(); }

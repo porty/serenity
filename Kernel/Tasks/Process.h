@@ -641,6 +641,29 @@ public:
     RecursiveSpinlockProtected<OwnPtr<Memory::AddressSpace>, LockRank::None>& address_space() { return m_space; }
     RecursiveSpinlockProtected<OwnPtr<Memory::AddressSpace>, LockRank::None> const& address_space() const { return m_space; }
 
+    // Use this instead of address_space().with() to remove or replace regions in the given range.
+    //
+    // The Region destructor waits for page faults in progress on that region. We must not get there while holding
+    // the address space spinlock, since the thread handling the fault may have been preempted and can't be scheduled
+    // on this processor until we release the lock. New page faults can only start while holding that lock,
+    // so once there are none in progress, the destructor won't have to wait.
+    template<typename Callback>
+    auto with_address_space_without_page_faults_in_range(Memory::VirtualRange const& range, Callback callback)
+    {
+        using ResultType = decltype(callback(declval<OwnPtr<Memory::AddressSpace>&>()));
+        for (;;) {
+            auto result = address_space().with([&](auto& space) -> Optional<ResultType> {
+                if (space->has_page_faults_in_progress(range))
+                    return {};
+                return callback(space);
+            });
+            if (result.has_value())
+                return result.release_value();
+            // Sleep instead of just yielding, as the other thread may have a lower priority than this one.
+            (void)Thread::current()->sleep(Duration::from_milliseconds(1));
+        }
+    }
+
     VirtualAddress signal_trampoline() const
     {
         return with_protected_data([](auto& protected_data) { return protected_data.signal_trampoline; });

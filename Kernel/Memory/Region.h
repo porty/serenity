@@ -224,6 +224,7 @@ public:
 
     void start_handling_page_fault(Badge<MemoryManager>) { m_in_progress_page_faults++; }
     void finish_handling_page_fault(Badge<MemoryManager>) { m_in_progress_page_faults--; }
+    [[nodiscard]] bool has_page_faults_in_progress() const { return m_in_progress_page_faults != 0; }
 
 private:
     enum class ShouldLockVMObject {

@@ -371,3 +371,43 @@ TEST_CASE(inode_mmap_read_race)
     MUST(thread1->join());
     MUST(thread2->join());
 }
+
+TEST_CASE(replace_mapping_during_page_fault)
+{
+    // This test case covers replacing (parts of) a region while another thread is handling a page fault in that region.
+    // This used to deadlock the kernel if the faulting thread got preempted during the page fault.
+
+    static constexpr size_t REGION_PAGE_COUNT = 64;
+    static constexpr size_t REPLACED_PAGE_COUNT = 16;
+    static constexpr size_t ITERATIONS = 20'000;
+
+    auto* mem = reinterpret_cast<u8 volatile*>(mmap(nullptr, REGION_PAGE_COUNT * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    VERIFY(mem != MAP_FAILED);
+
+    ScopeGuard guard = [mem] { munmap(const_cast<u8*>(mem), REGION_PAGE_COUNT * PAGE_SIZE); };
+
+    Atomic<bool> done { false };
+
+    auto faulting_thread = Threading::Thread::construct([mem, &done] {
+        while (!done.load(AK::memory_order_acquire)) {
+            for (size_t i = 0; i < REGION_PAGE_COUNT; i++)
+                mem[i * PAGE_SIZE] = i;
+        }
+
+        return 0;
+    });
+
+    faulting_thread->start();
+
+    for (size_t i = 0; i < ITERATIONS; i++) {
+        auto* address = const_cast<u8*>(mem) + ((i % (REGION_PAGE_COUNT - REPLACED_PAGE_COUNT)) * PAGE_SIZE);
+        auto* result = mmap(address, REPLACED_PAGE_COUNT * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
+        if (result != address) {
+            FAIL("mmap failed");
+            break;
+        }
+    }
+
+    done.store(true, AK::memory_order_release);
+    MUST(faulting_thread->join());
+}

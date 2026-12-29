@@ -284,6 +284,17 @@ ErrorOr<Vector<Region*, 4>> AddressSpace::find_regions_intersecting(VirtualRange
     return regions;
 }
 
+bool AddressSpace::has_page_faults_in_progress(VirtualRange const& range)
+{
+    auto* first_region = m_region_tree.regions().find_largest_not_above(range.base().get());
+    auto it = first_region ? m_region_tree.regions().begin_from(*first_region) : m_region_tree.regions().begin();
+    for (; !it.is_end() && (*it).vaddr() < range.end(); ++it) {
+        if ((*it).range().end() > range.base() && (*it).has_page_faults_in_progress())
+            return true;
+    }
+    return false;
+}
+
 // Carve out a virtual address range from a region and return the two regions on either side
 ErrorOr<Vector<Region*, 2>> AddressSpace::try_split_region_around_range(Region const& source_region, VirtualRange const& desired_range)
 {

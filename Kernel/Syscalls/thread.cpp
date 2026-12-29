@@ -120,9 +120,12 @@ void Process::sys$exit_thread(Userspace<void*> exit_value, Userspace<void*> stac
     PerformanceManager::add_thread_exit_event(*current_thread);
 
     if (stack_location) {
-        auto unmap_result = address_space().with([&](auto& space) {
-            return space->unmap_mmap_range(stack_location.vaddr(), stack_size);
-        });
+        auto unmap_result = [&] -> ErrorOr<void> {
+            auto range = TRY(Memory::expand_range_to_page_boundaries(stack_location.ptr(), stack_size));
+            return with_address_space_without_page_faults_in_range(range, [&](auto& space) {
+                return space->unmap_mmap_range(stack_location.vaddr(), stack_size);
+            });
+        }();
         if (unmap_result.is_error())
             dbgln("Failed to unmap thread stack, terminating thread anyway. Error code: {}", unmap_result.error());
     }

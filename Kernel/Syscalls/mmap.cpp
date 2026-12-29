@@ -172,7 +172,8 @@ ErrorOr<FlatPtr> Process::sys$mmap(Userspace<Syscall::SC_mmap_params const*> use
         memory_type = vmobject_and_memory_type.memory_type;
     }
 
-    return address_space().with([&](auto& space) -> ErrorOr<FlatPtr> {
+    auto range_to_replace = map_fixed ? requested_range : Memory::VirtualRange { {}, 0 };
+    return with_address_space_without_page_faults_in_range(range_to_replace, [&](auto& space) -> ErrorOr<FlatPtr> {
         // If MAP_FIXED is specified, existing mappings that intersect the requested range are removed.
         if (map_fixed)
             TRY(space->unmap_mmap_range(VirtualAddress(addr), size));
@@ -226,7 +227,7 @@ ErrorOr<FlatPtr> Process::sys$mprotect(Userspace<void*> addr, size_t size, int p
     if (!is_user_range(range_to_mprotect))
         return EFAULT;
 
-    return address_space().with([&](auto& space) -> ErrorOr<FlatPtr> {
+    return with_address_space_without_page_faults_in_range(range_to_mprotect, [&](auto& space) -> ErrorOr<FlatPtr> {
         if (auto* whole_region = space->find_region_from_range(range_to_mprotect)) {
             if (!whole_region->is_mmap())
                 return EPERM;
@@ -416,7 +417,8 @@ ErrorOr<FlatPtr> Process::sys$munmap(Userspace<void*> addr, size_t size)
 {
     VERIFY_NO_PROCESS_BIG_LOCK(this);
     TRY(require_promise(Pledge::stdio));
-    TRY(address_space().with([&](auto& space) {
+    auto range_to_unmap = TRY(Memory::expand_range_to_page_boundaries(addr.ptr(), size));
+    TRY(with_address_space_without_page_faults_in_range(range_to_unmap, [&](auto& space) {
         return space->unmap_mmap_range(addr.vaddr(), size);
     }));
     return 0;
@@ -430,7 +432,7 @@ ErrorOr<FlatPtr> Process::sys$mremap(Userspace<Syscall::SC_mremap_params const*>
 
     auto old_range = TRY(Memory::expand_range_to_page_boundaries((FlatPtr)params.old_address, params.old_size));
 
-    return address_space().with([&](auto& space) -> ErrorOr<FlatPtr> {
+    return with_address_space_without_page_faults_in_range(old_range, [&](auto& space) -> ErrorOr<FlatPtr> {
         auto* old_region = space->find_region_from_range(old_range);
         if (!old_region)
             return EINVAL;
