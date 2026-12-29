@@ -972,6 +972,8 @@ void Processor::smp_cleanup_message(ProcessorMessage& msg)
 bool Processor::smp_process_pending_messages()
 {
     VERIFY(s_smp_enabled);
+    VERIFY_INTERRUPTS_DISABLED();
+    VERIFY(this == &Processor::current());
 
     bool did_process = false;
     enter_critical();
@@ -1064,6 +1066,7 @@ bool Processor::smp_enqueue_message(ProcessorMessage& msg)
 
 void Processor::smp_broadcast_message(ProcessorMessage& msg)
 {
+    VERIFY_INTERRUPTS_DISABLED();
     auto& current_processor = Processor::current();
 
     dbgln_if(SMP_DEBUG, "SMP[{}]: Broadcast message {} to cpus: {} processor: {}", current_processor.id(), VirtualAddress(&msg), count(), VirtualAddress(&current_processor));
@@ -1105,6 +1108,7 @@ void Processor::smp_broadcast_wait_sync(ProcessorMessage& msg)
 
 void Processor::smp_unicast_message(u32 cpu, ProcessorMessage& msg, bool async)
 {
+    VERIFY_INTERRUPTS_DISABLED();
     auto& current_processor = Processor::current();
     VERIFY(cpu != current_processor.id());
     auto& target_processor = processors()[cpu];
@@ -1144,6 +1148,9 @@ void Processor::smp_unicast(u32 cpu, Function<void()> callback, bool async)
 
 void Processor::smp_broadcast_flush_tlb(Memory::PageDirectory const* page_directory, VirtualAddress vaddr, size_t page_count)
 {
+    // We flush our own TLB and leave the other ones to the other processors, so we must not move to another one in between.
+    InterruptDisabler disabler;
+
     auto& msg = smp_get_from_pool();
     msg.async = false;
     msg.type = ProcessorMessage::FlushTlb;
