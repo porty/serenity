@@ -80,11 +80,9 @@ ErrorOr<size_t> MasterPTY::write(OpenFileDescription&, u64, UserOrKernelBuffer c
 
 bool MasterPTY::can_read(OpenFileDescription const&, u64) const
 {
-    return m_slave.with([this](auto& slave) -> bool {
-        if (!slave)
-            return true;
-        return !m_buffer->is_empty();
-    });
+    // NOTE: This is called while threads are being woken up, and write() wakes up threads while holding the m_slave spinlock.
+    //       So we can't take that spinlock here.
+    return m_slave_closed.load() || !m_buffer->is_empty();
 }
 
 bool MasterPTY::can_write(OpenFileDescription const&, u64) const
@@ -98,8 +96,10 @@ void MasterPTY::notify_slave_closed(Badge<SlavePTY>)
         dbgln_if(MASTERPTY_DEBUG, "MasterPTY({}): slave closed, my retains: {}, slave retains: {}", m_index, ref_count(), slave->ref_count());
         // +1 ref for my MasterPTY::m_slave
         // +1 ref for OpenFileDescription::m_device
-        if (slave->ref_count() == 2)
+        if (slave->ref_count() == 2) {
             slave = nullptr;
+            m_slave_closed.store(true);
+        }
     });
 }
 

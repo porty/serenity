@@ -36,7 +36,8 @@ u32 FutexQueue::wake_n_requeue(u32 wake_count, FutexQueue& target_futex_queue, u
     VERIFY(&target_futex_queue != this);
 
     // We release our lock while still holding the locks of the blockers, so make sure that this doesn't enable interrupts.
-    InterruptDisabler disabler;
+    // This lock also has to be taken before the ones of both queues, see WakeLocker.
+    SpinlockLocker scheduler_lock(g_scheduler_lock);
 
     u32 did_wake = 0;
     Vector<BlockerInfo, 4> blockers_to_requeue;
@@ -97,7 +98,7 @@ u32 FutexQueue::wake_n(u32 wake_count, Optional<u32> const& bitset, bool& is_emp
         is_empty = false;
         return 0; // should we assert instead?
     }
-    SpinlockLocker lock(m_lock);
+    WakeLocker lock(*this);
     dbgln_if(FUTEXQUEUE_DEBUG, "FutexQueue @ {}: wake_n({})", this, wake_count);
     u32 did_wake = 0;
     unblock_all_blockers_whose_conditions_are_met_locked([&](Thread::Blocker& b, void*, bool& stop_iterating) {
@@ -119,7 +120,7 @@ u32 FutexQueue::wake_n(u32 wake_count, Optional<u32> const& bitset, bool& is_emp
 
 u32 FutexQueue::wake_all(bool& is_empty)
 {
-    SpinlockLocker lock(m_lock);
+    WakeLocker lock(*this);
     dbgln_if(FUTEXQUEUE_DEBUG, "FutexQueue @ {}: wake_all", this);
     u32 did_wake = 0;
     unblock_all_blockers_whose_conditions_are_met_locked([&](Thread::Blocker& b, void*, bool&) {

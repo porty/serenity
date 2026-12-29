@@ -346,10 +346,44 @@ public:
         }
 
     protected:
+        // Has to be used instead of just locking m_lock by everything that may wake up threads.
+        //
+        // Thread::block_impl() holds g_scheduler_lock while it adds a blocker to its set, and waking up a thread needs that lock too.
+        // So it always has to be taken before m_lock, otherwise two processors could wait for each other forever.
+        // This also means that locks that are needed for checking whether a thread can be woken up can't be held while waking up threads.
+        class WakeLocker {
+            AK_MAKE_NONCOPYABLE(WakeLocker);
+            AK_MAKE_NONMOVABLE(WakeLocker);
+
+        public:
+            explicit WakeLocker(BlockerSet const& blocker_set)
+                : m_blocker_set(blocker_set)
+                // Threads are woken up by a deferred call in this case, see Thread::unblock_from_blocker().
+                , m_holds_scheduler_lock(!Processor::current_in_irq())
+            {
+                if (m_holds_scheduler_lock)
+                    m_scheduler_interrupts_state = g_scheduler_lock.lock();
+                m_interrupts_state = m_blocker_set.m_lock.lock();
+            }
+
+            ~WakeLocker()
+            {
+                m_blocker_set.m_lock.unlock(m_interrupts_state);
+                if (m_holds_scheduler_lock)
+                    g_scheduler_lock.unlock(m_scheduler_interrupts_state);
+            }
+
+        private:
+            BlockerSet const& m_blocker_set;
+            bool const m_holds_scheduler_lock;
+            InterruptsState m_scheduler_interrupts_state {};
+            InterruptsState m_interrupts_state {};
+        };
+
         template<typename Callback>
         bool unblock_all_blockers_whose_conditions_are_met(Callback try_to_unblock_one)
         {
-            SpinlockLocker lock(m_lock);
+            WakeLocker lock(*this);
             return unblock_all_blockers_whose_conditions_are_met_locked(try_to_unblock_one);
         }
 
@@ -1135,7 +1169,7 @@ private:
     public:
         void thread_did_exit(void* exit_value)
         {
-            SpinlockLocker lock(m_lock);
+            WakeLocker lock(*this);
             VERIFY(!m_thread_did_exit);
             m_thread_did_exit = true;
             m_exit_value.store(exit_value, AK::MemoryOrder::memory_order_release);
@@ -1143,7 +1177,7 @@ private:
         }
         void thread_finalizing()
         {
-            SpinlockLocker lock(m_lock);
+            WakeLocker lock(*this);
             // A thread that was killed never called Thread::exit(), so there's no exit value to hand out. Its joiner can still be in
             // here if it was killed as well but didn't get to run yet.
             m_thread_did_exit = true;

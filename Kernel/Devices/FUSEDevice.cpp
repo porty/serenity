@@ -93,7 +93,8 @@ ErrorOr<size_t> FUSEDevice::read(OpenFileDescription& description, u64, UserOrKe
 
 ErrorOr<size_t> FUSEDevice::write(OpenFileDescription& description, u64, UserOrKernelBuffer const& buffer, size_t size)
 {
-    return m_instances.with([&](auto& instances) -> ErrorOr<size_t> {
+    bool did_receive_response = false;
+    auto result = m_instances.with([&](auto& instances) -> ErrorOr<size_t> {
         auto instance_iterator = instances.active_instances.find(&description);
 
         if (instance_iterator == instances.active_instances.end())
@@ -115,7 +116,7 @@ ErrorOr<size_t> FUSEDevice::write(OpenFileDescription& description, u64, UserOrK
                 instance.expecting_header = false;
             } else {
                 instance.response_ready = true;
-                m_instance_queue.notify_all();
+                did_receive_response = true;
             }
         } else {
             fuse_out_header* existing_header = bit_cast<fuse_out_header*>(instance.response->data());
@@ -125,7 +126,7 @@ ErrorOr<size_t> FUSEDevice::write(OpenFileDescription& description, u64, UserOrK
                 return Error::from_errno(EINVAL);
 
             instance.response_ready = true;
-            m_instance_queue.notify_all();
+            did_receive_response = true;
             u64 length = existing_header->len - sizeof(fuse_out_header);
             dbgln_if(FUSE_DEBUG, "request: response length: {}", length);
             TRY(buffer.read(instance.response->data() + sizeof(fuse_out_header), 0, length));
@@ -133,6 +134,11 @@ ErrorOr<size_t> FUSEDevice::write(OpenFileDescription& description, u64, UserOrK
 
         return size;
     });
+
+    // NOTE: can_read() is called while holding the scheduler lock and takes the m_instances spinlock, so we can't hold that one here.
+    if (did_receive_response)
+        m_instance_queue.notify_all();
+    return result;
 }
 
 ErrorOr<void> FUSEDevice::queue_request(OpenFileDescription const& description, Bytes bytes, InstanceTracker& instances)

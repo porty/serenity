@@ -26,7 +26,7 @@ bool DeprecatedWaitQueue::should_add_blocker(Thread::Blocker& b, void*)
 u32 DeprecatedWaitQueue::wake_one()
 {
     u32 did_wake = 0;
-    SpinlockLocker lock(m_lock);
+    WakeLocker lock(*this);
     dbgln_if(WAITQUEUE_DEBUG, "DeprecatedWaitQueue @ {}: wake_one", this);
     bool did_unblock_one = unblock_all_blockers_whose_conditions_are_met_locked([&](Thread::Blocker& b, void*, bool& stop_iterating) {
         VERIFY(b.blocker_type() == Thread::Blocker::Type::Queue);
@@ -48,7 +48,7 @@ u32 DeprecatedWaitQueue::wake_n(u32 wake_count)
 {
     if (wake_count == 0)
         return 0; // should we assert instead?
-    SpinlockLocker lock(m_lock);
+    WakeLocker lock(*this);
     dbgln_if(WAITQUEUE_DEBUG, "DeprecatedWaitQueue @ {}: wake_n({})", this, wake_count);
     u32 did_wake = 0;
 
@@ -71,7 +71,7 @@ u32 DeprecatedWaitQueue::wake_n(u32 wake_count)
 
 u32 DeprecatedWaitQueue::wake_all()
 {
-    SpinlockLocker lock(m_lock);
+    WakeLocker lock(*this);
 
     dbgln_if(WAITQUEUE_DEBUG, "DeprecatedWaitQueue @ {}: wake_all", this);
     u32 did_wake = 0;

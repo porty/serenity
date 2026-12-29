@@ -60,13 +60,16 @@ void Thread::Blocker::begin_blocking(Badge<Thread>)
 
 auto Thread::Blocker::end_blocking(Badge<Thread>, bool did_timeout) -> BlockResult
 {
-    SpinlockLocker lock(m_lock);
     // if m_is_blocking is false here, some thread forced to
     // unblock us when we get here. This is only called from the
     // thread that was blocked.
     VERIFY(Thread::current() == m_thread);
-    m_is_blocking = false;
+    {
+        SpinlockLocker lock(m_lock);
+        m_is_blocking = false;
+    }
 
+    // NOTE: This may need the lock of our blocker set, which has to be taken before m_lock.
     was_unblocked(did_timeout);
     return block_result();
 }
@@ -470,11 +473,10 @@ size_t Thread::SelectBlocker::collect_unblocked_flags()
 void Thread::SelectBlocker::was_unblocked(bool did_timeout)
 {
     Blocker::was_unblocked(did_timeout);
+    // Someone may still be updating the unblocked flags, since we only get removed from the blocker sets later.
+    SpinlockLocker lock(m_lock);
     if (!did_timeout && !was_interrupted()) {
-        {
-            SpinlockLocker lock(m_lock);
-            VERIFY(m_did_unblock);
-        }
+        VERIFY(m_did_unblock);
         size_t count = collect_unblocked_flags();
         // If we were blocked and didn't time out, we should have at least one unblocked fd!
         VERIFY(count > 0);
@@ -542,7 +544,7 @@ Thread::WaitBlockerSet::ProcessBlockInfo::~ProcessBlockInfo() = default;
 
 void Thread::WaitBlockerSet::try_unblock(Thread::WaitBlocker& blocker)
 {
-    SpinlockLocker lock(m_lock);
+    WakeLocker lock(*this);
     // We if we have any processes pending
     for (size_t i = 0; i < m_processes.size(); i++) {
         auto& info = m_processes[i];
@@ -567,11 +569,13 @@ void Thread::WaitBlockerSet::try_unblock(Thread::WaitBlocker& blocker)
 
 void Thread::WaitBlockerSet::register_new_child(Process& process)
 {
+    SpinlockLocker lock(m_lock);
     m_processes.try_append(ProcessBlockInfo(process)).release_value_but_fixme_should_propagate_errors();
 }
 
 bool Thread::WaitBlockerSet::has_waitee(Variant<Empty, NonnullRefPtr<Process>, NonnullRefPtr<ProcessGroup>> const& waitee) const
 {
+    SpinlockLocker lock(m_lock);
     return waitee.visit(
         [this](Empty const&) {
             return !m_processes.is_empty();
@@ -586,7 +590,7 @@ bool Thread::WaitBlockerSet::has_waitee(Variant<Empty, NonnullRefPtr<Process>, N
 
 void Thread::WaitBlockerSet::disown_child(Process& process)
 {
-    SpinlockLocker lock(m_lock);
+    WakeLocker lock(*this);
     if (m_finalized)
         return;
     for (size_t i = 0; i < m_processes.size();) {
@@ -616,7 +620,7 @@ bool Thread::WaitBlockerSet::unblock(Process& process, WaitBlocker::UnblockFlags
     bool did_wait = false;
     bool was_waited_already = false;
 
-    SpinlockLocker lock(m_lock);
+    WakeLocker lock(*this);
     if (m_finalized)
         return false;
     if (flags != WaitBlocker::UnblockFlags::Terminated) {

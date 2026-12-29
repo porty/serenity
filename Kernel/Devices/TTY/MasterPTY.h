@@ -49,6 +49,7 @@ private:
     }
 
     RecursiveSpinlockProtected<RefPtr<SlavePTY>, LockRank::None> m_slave;
+    Atomic<bool> m_slave_closed { false };
     unsigned m_index;
     bool m_closed { false };
     NonnullOwnPtr<DoubleBuffer> m_buffer;

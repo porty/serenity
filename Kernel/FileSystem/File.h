@@ -34,7 +34,11 @@ public:
 
     void unblock_all_blockers_whose_conditions_are_met()
     {
-        SpinlockLocker lock(m_lock);
+        // Adding a blocker checks its conditions while holding m_lock, so nobody can miss anything if there are no blockers yet.
+        if (is_empty())
+            return;
+
+        WakeLocker lock(*this);
         BlockerSet::unblock_all_blockers_whose_conditions_are_met_locked([&](auto& b, void* data, bool&) {
             VERIFY(b.blocker_type() == Thread::Blocker::Type::File);
             auto& blocker = static_cast<Thread::FileBlocker&>(b);
