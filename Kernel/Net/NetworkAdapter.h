@@ -146,8 +146,10 @@ private:
     };
     SpinlockProtected<PacketQueue, LockRank::None> m_packet_queue {};
 
-    // Keep some buffers around, since allocating them for every packet would be slow.
-    static constexpr size_t max_unused_packets = 128;
+    // Keep some buffers around, since allocating them for every packet would be slow. There should be enough of them for a full
+    // queue, so that interrupt handlers rarely need to allocate any. But the packets of the loopback adapter are too big for that.
+    static constexpr size_t max_unused_packet_memory = 8 * MiB;
+    size_t max_unused_packets() const { return min(max_packet_buffers, max_unused_packet_memory / max<size_t>(m_mtu, PAGE_SIZE)); }
     SpinlockProtected<PacketQueue, LockRank::None> m_unused_packets {};
     FixedStringBuffer<IFNAMSIZ> m_name;
     u32 m_packets_in { 0 };

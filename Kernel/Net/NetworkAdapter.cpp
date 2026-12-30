@@ -184,9 +184,9 @@ void NetworkAdapter::release_packet_buffer(PacketWithTimestamp& packet)
 {
     // Replace the oldest buffer if there are enough of them. This gets rid of buffers that are too small for the current traffic.
     // NOTE: This can't be called by interrupt handlers, since they must not free memory.
-    auto no_longer_needed = m_unused_packets.with([&packet](auto& unused) -> RefPtr<PacketWithTimestamp> {
+    auto no_longer_needed = m_unused_packets.with([&](auto& unused) -> RefPtr<PacketWithTimestamp> {
         unused.packets.append(packet);
-        if (unused.size < max_unused_packets) {
+        if (unused.size < max_unused_packets()) {
             unused.size++;
             return nullptr;
         }
