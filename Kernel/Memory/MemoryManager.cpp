@@ -1280,6 +1280,29 @@ ErrorOr<NonnullOwnPtr<Region>> MemoryManager::allocate_kernel_region_with_vmobje
     return region;
 }
 
+static void dump_memory_usage_of_all_processes()
+{
+    Process::for_each_ignoring_process_lists([&](Process const& process) {
+        size_t amount_resident = 0;
+        size_t amount_shared = 0;
+        size_t amount_virtual = 0;
+        process.address_space().with([&](auto& space) {
+            amount_resident = space->amount_resident();
+            amount_shared = space->amount_shared();
+            amount_virtual = space->amount_virtual();
+        });
+        process.name().with([&](auto& process_name) {
+            dbgln("{}({}) resident:{}, shared:{}, virtual:{}",
+                process_name.representable_view(),
+                process.pid(),
+                amount_resident / PAGE_SIZE,
+                amount_shared / PAGE_SIZE,
+                amount_virtual / PAGE_SIZE);
+        });
+        return IterationDecision::Continue;
+    });
+}
+
 ErrorOr<CommittedPhysicalPageSet> MemoryManager::commit_physical_pages(size_t page_count)
 {
     VERIFY(page_count > 0);
@@ -1294,25 +1317,14 @@ ErrorOr<CommittedPhysicalPageSet> MemoryManager::commit_physical_pages(size_t pa
         return CommittedPhysicalPageSet { {}, page_count };
     });
     if (result.is_error()) {
-        Process::for_each_ignoring_process_lists([&](Process const& process) {
-            size_t amount_resident = 0;
-            size_t amount_shared = 0;
-            size_t amount_virtual = 0;
-            process.address_space().with([&](auto& space) {
-                amount_resident = space->amount_resident();
-                amount_shared = space->amount_shared();
-                amount_virtual = space->amount_virtual();
+        // The caller may hold the spinlock of a VMObject, which we would need as well. So wait until it has released all spinlocks.
+        static Atomic<bool> s_dump_is_pending = false;
+        if (!s_dump_is_pending.exchange(true)) {
+            Processor::deferred_call_queue([] {
+                s_dump_is_pending = false;
+                dump_memory_usage_of_all_processes();
             });
-            process.name().with([&](auto& process_name) {
-                dbgln("{}({}) resident:{}, shared:{}, virtual:{}",
-                    process_name.representable_view(),
-                    process.pid(),
-                    amount_resident / PAGE_SIZE,
-                    amount_shared / PAGE_SIZE,
-                    amount_virtual / PAGE_SIZE);
-            });
-            return IterationDecision::Continue;
-        });
+        }
     }
     return result;
 }

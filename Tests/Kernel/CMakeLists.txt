@@ -43,6 +43,7 @@ set(LIBTEST_BASED_SOURCES
     TestExt2FS.cpp
     TestFileLock.cpp
     TestFileSystemDirentTypes.cpp
+    TestForkMemoryUsage.cpp
     TestInvalidUIDSet.cpp
     TestSFNUtilities.cpp
     TestSharedInodeVMObject.cpp
