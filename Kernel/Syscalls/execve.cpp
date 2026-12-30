@@ -706,7 +706,8 @@ static Array<ELF::AuxiliaryValue, auxiliary_vector_size> generate_auxiliary_vect
 #if ARCH(X86_64)
         { ELF::AuxiliaryValue::HwCap, (long)CPUID(1).edx() },
 #elif ARCH(AARCH64)
-        { ELF::AuxiliaryValue::HwCap, (long)0 },
+        // FIXME: Only report what all processors support once we support SMP on AArch64.
+        { ELF::AuxiliaryValue::HwCap, (long)userspace_hardware_capabilities(Processor::current().features()) },
 #elif ARCH(RISCV64)
         { ELF::AuxiliaryValue::HwCap, (long)0 }, // TODO
 #else

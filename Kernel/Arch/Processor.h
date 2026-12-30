@@ -100,6 +100,7 @@ public:
     {
         return m_features.has_flag(feature);
     }
+    ALWAYS_INLINE CPUFeature::Type const& features() const { return m_features; }
     static StringView platform_string();
 
     static u32 count()

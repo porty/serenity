@@ -22,7 +22,7 @@
 #define AT_GID 13           /* a_val holds real group id of process */
 #define AT_EGID 14          /* a_val holds effective group id of process */
 #define AT_PLATFORM 15      /* a_val points to a string containing platform name */
-#define AT_HWCAP 16         /* a_val contains bitmask of CPU features. Equivalent to CPUID 1.EDX*/
+#define AT_HWCAP 16         /* a_val contains bitmask of CPU features. CPUID 1.EDX on x86-64, HWCAP_* on AArch64 */
 #define AT_CLKTCK 17        /* a_val contains frequency at which times() increments. (Re: Spec. What is times()?) */
 #define AT_SECURE 23        /* a_val holds 1 if program in secure mode (e.g. suid). Otherwise 0 */
 #define AT_BASE_PLATFORM 24 /* a_ptr points to a string identifying base platform name, which might be different from platform (e.g x86_64 when in i386 compat)  */
@@ -31,6 +31,23 @@
 #define AT_EXECFN 31        /* a_ptr points to filename of executed program */
 #define AT_EXE_BASE 32      /* a_ptr holds base address where main program was loaded into memory */
 #define AT_EXE_SIZE 33      /* a_val holds the size of the main program in memory */
+
+/* AT_HWCAP bits on AArch64. These have the same values as on Linux. */
+#ifdef __aarch64__
+#    define HWCAP_FP (1 << 0)
+#    define HWCAP_ASIMD (1 << 1)
+#    define HWCAP_AES (1 << 3)
+#    define HWCAP_PMULL (1 << 4)
+#    define HWCAP_SHA1 (1 << 5)
+#    define HWCAP_SHA2 (1 << 6)
+#    define HWCAP_CRC32 (1 << 7)
+#    define HWCAP_ATOMICS (1 << 8)
+#    define HWCAP_SHA3 (1 << 17)
+#    define HWCAP_ASIMDDP (1 << 20)
+#    define HWCAP_SHA512 (1 << 21)
+#    define HWCAP_DIT (1 << 24)
+#    define HWCAP_SB (1 << 29)
+#endif
 
 /* Auxiliary Vector types, from Intel386 ABI ver 1.0 section 2.3.3 */
 typedef struct

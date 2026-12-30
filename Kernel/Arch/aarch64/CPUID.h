@@ -271,6 +271,9 @@ StringView cpu_feature_to_name(CPUFeature::Type const&);
 StringView cpu_feature_to_description(CPUFeature::Type const&);
 NonnullOwnPtr<KString> build_cpu_feature_names(CPUFeature::Type const&);
 
+// Returns the HWCAP_* bits for AT_HWCAP.
+u64 userspace_hardware_capabilities(CPUFeature::Type const&);
+
 u8 detect_physical_address_bit_width();
 u8 detect_virtual_address_bit_width();
 

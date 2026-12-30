@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <Kernel/API/POSIX/sys/auxv.h>
 #include <Kernel/Arch/aarch64/CPUID.h>
 
 namespace Kernel {
@@ -28,35 +29,36 @@ CPUFeature::Type detect_cpu_features()
     auto translation_control_register = Aarch64::TCR_EL1::read();
 
     // positives
-    if (instruction_set_attribute_register_0.AES == 0b0001)
+    // NOTE: Higher values of these fields include the features of all lower values.
+    if (instruction_set_attribute_register_0.AES >= 0b0001)
         features |= CPUFeature::AES;
-    if (instruction_set_attribute_register_0.AES == 0b0010)
+    if (instruction_set_attribute_register_0.AES >= 0b0010)
         features |= CPUFeature::PMULL;
-    if (instruction_set_attribute_register_0.SHA1 == 0b0001)
+    if (instruction_set_attribute_register_0.SHA1 >= 0b0001)
         features |= CPUFeature::SHA1;
-    if (instruction_set_attribute_register_0.SHA2 == 0b0001)
+    if (instruction_set_attribute_register_0.SHA2 >= 0b0001)
         features |= CPUFeature::SHA256;
-    if (instruction_set_attribute_register_0.SHA2 == 0b0010)
+    if (instruction_set_attribute_register_0.SHA2 >= 0b0010)
         features |= CPUFeature::SHA512;
-    if (instruction_set_attribute_register_0.CRC32 == 0b0001)
+    if (instruction_set_attribute_register_0.CRC32 >= 0b0001)
         features |= CPUFeature::CRC32;
-    if (instruction_set_attribute_register_0.Atomic == 0b0010)
+    if (instruction_set_attribute_register_0.Atomic >= 0b0010)
         features |= CPUFeature::LSE;
-    if (instruction_set_attribute_register_0.Atomic == 0b0011)
+    if (instruction_set_attribute_register_0.Atomic >= 0b0011)
         features |= CPUFeature::LSE128;
     if (instruction_set_attribute_register_0.TME == 0b0001)
         // TODO: confirm that—missing in the spec
         features |= CPUFeature::TME;
     if (instruction_set_attribute_register_0.RDM == 0b0001)
         features |= CPUFeature::RDM;
-    if (instruction_set_attribute_register_0.SHA3 == 0b0001)
+    if (instruction_set_attribute_register_0.SHA3 >= 0b0001)
         features |= CPUFeature::SHA3;
     if (instruction_set_attribute_register_0.SM3 == 0b0001)
         features |= CPUFeature::SM3;
     if (instruction_set_attribute_register_0.SM4 == 0b0001)
         // TODO: confirm that—unclear spec
         features |= CPUFeature::SM4;
-    if (instruction_set_attribute_register_0.DP == 0b0001)
+    if (instruction_set_attribute_register_0.DP >= 0b0001)
         features |= CPUFeature::DotProd;
     if (instruction_set_attribute_register_0.FHM == 0b0001)
         features |= CPUFeature::FHM;
@@ -98,7 +100,7 @@ CPUFeature::Type detect_cpu_features()
         features |= CPUFeature::PACIMP;
     if (instruction_set_attribute_register_1.FRINTTS == 0b0001)
         features |= CPUFeature::FRINTTS;
-    if (instruction_set_attribute_register_1.SB == 0b0001)
+    if (instruction_set_attribute_register_1.SB >= 0b0001)
         features |= CPUFeature::SB;
     if (instruction_set_attribute_register_1.SPECRES == 0b0001)
         features |= CPUFeature::SPECRES;
@@ -169,7 +171,7 @@ CPUFeature::Type detect_cpu_features()
         features |= CPUFeature::AMUv1;
     if (processor_feature_register_0.AMU == 0b0010)
         features |= CPUFeature::AMUv1p1;
-    if (processor_feature_register_0.DIT == 0b0001)
+    if (processor_feature_register_0.DIT >= 0b0001)
         features |= CPUFeature::DIT;
     if (processor_feature_register_0.RME == 0b0001)
         features |= CPUFeature::RME;
@@ -462,6 +464,31 @@ CPUFeature::Type detect_cpu_features()
         features |= CPUFeature::B16B16;
 
     return features;
+}
+
+u64 userspace_hardware_capabilities(CPUFeature::Type const& features)
+{
+    // Only report features that work in userspace without any further support from the kernel.
+    // For example, SVE needs the kernel to save more registers. HWCAP_CPUID promises that reads of the ID registers are emulated.
+    // NOTE: The kernel is built for ARMv8-A with FP and AdvSIMD, so these are always there.
+    u64 capabilities = HWCAP_FP | HWCAP_ASIMD;
+
+    auto add_if_supported = [&](CPUFeature::Type const& feature, u64 capability) {
+        if (features.has_flag(feature))
+            capabilities |= capability;
+    };
+    add_if_supported(CPUFeature::AES, HWCAP_AES);
+    add_if_supported(CPUFeature::PMULL, HWCAP_PMULL);
+    add_if_supported(CPUFeature::SHA1, HWCAP_SHA1);
+    add_if_supported(CPUFeature::SHA256, HWCAP_SHA2);
+    add_if_supported(CPUFeature::CRC32, HWCAP_CRC32);
+    add_if_supported(CPUFeature::LSE, HWCAP_ATOMICS);
+    add_if_supported(CPUFeature::SHA3, HWCAP_SHA3);
+    add_if_supported(CPUFeature::DotProd, HWCAP_ASIMDDP);
+    add_if_supported(CPUFeature::SHA512, HWCAP_SHA512);
+    add_if_supported(CPUFeature::DIT, HWCAP_DIT);
+    add_if_supported(CPUFeature::SB, HWCAP_SB);
+    return capabilities;
 }
 
 // https://developer.arm.com/downloads/-/exploration-tools/feature-names-for-a-profile
