@@ -861,6 +861,12 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
 
         if (tcp_packet.sequence_number() != socket->ack_number()) {
             dbgln_if(TCP_DEBUG, "Discarding out of order packet: seq {} vs. ack {}", tcp_packet.sequence_number(), socket->ack_number());
+            if (payload_size == 0 && tcp_packet.sequence_number() == socket->ack_number() - 1) {
+                // The peer wants to know whether we are still here, or whether there is space in the receive buffer again.
+                // That needs a response every time, unlike the duplicate ACKs below.
+                (void)socket->send_ack(true);
+                return;
+            }
             if (socket->duplicate_acks() < TCPSocket::maximum_duplicate_acks) {
                 dbgln_if(TCP_DEBUG, "Sending ACK with same ack number to trigger fast retransmission");
                 socket->set_duplicate_acks(socket->duplicate_acks() + 1);

@@ -521,6 +521,80 @@ TEST_CASE(full_receive_buffer)
     close(server);
 }
 
+TEST_CASE(lost_window_update)
+{
+    int raw = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    if (raw < 0) {
+        warnln("Skipping this test, since only root can create raw sockets");
+        return;
+    }
+
+    auto [client, server] = connect_over_loopback();
+    auto port_of = [](int fd) {
+        sockaddr_in address {};
+        socklen_t size = sizeof(address);
+        VERIFY(getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+        return ntohs(address.sin_port);
+    };
+    auto client_port = port_of(client);
+    auto server_port = port_of(server);
+
+    // The peer has to respond every time, so repeat this more often than it sends duplicate ACKs.
+    for (size_t round = 0; round < 7; ++round) {
+        // Tell the client that the server has no space left. The server doesn't know about that, so it's the same as if the client
+        // didn't get the packet which says that there is space again.
+        struct [[gnu::packed]] {
+            u16 source_port;
+            u16 destination_port;
+            u32 sequence_number;
+            u32 ack_number;
+            u8 data_offset;
+            u8 flags;
+            u16 window;
+            u16 checksum;
+            u16 urgent;
+        } packet {};
+        static_assert(sizeof(packet) == 20);
+        packet.source_port = htons(server_port);
+        packet.destination_port = htons(client_port);
+        packet.data_offset = 5 << 4;
+        packet.flags = 0x10;
+
+        bool found = false;
+        auto file = MUST(Core::File::open("/sys/kernel/net/tcp"sv, Core::File::OpenMode::Read));
+        auto json = MUST(JsonValue::from_string(MUST(file->read_until_eof())));
+        json.as_array().for_each([&](JsonValue const& value) {
+            auto const& object = value.as_object();
+            if (object.get_u32("local_port"sv) != client_port || object.get_u32("peer_port"sv) != server_port)
+                return;
+            packet.sequence_number = htonl(object.get_u32("ack_number"sv).value());
+            packet.ack_number = htonl(object.get_u32("sequence_number"sv).value());
+            found = true;
+        });
+        VERIFY(found);
+
+        sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+        EXPECT_EQ(sendto(raw, &packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&address), sizeof(address)), static_cast<ssize_t>(sizeof(packet)));
+
+        pollfd pfd { client, POLLOUT, 0 };
+        for (size_t i = 0; i < 50 && poll(&pfd, 1, 0) == 1; ++i)
+            usleep(10'000);
+        EXPECT_EQ(poll(&pfd, 1, 0), 0);
+        EXPECT_EQ(poll(&pfd, 1, 5'000), 1);
+
+        u8 byte = round;
+        EXPECT_EQ(send(client, &byte, 1, MSG_DONTWAIT), 1);
+        byte = 0xff;
+        pfd = { server, POLLIN, 0 };
+        EXPECT_EQ(poll(&pfd, 1, 5'000), 1);
+        EXPECT_EQ(recv(server, &byte, 1, MSG_DONTWAIT), 1);
+        EXPECT_EQ(byte, round);
+    }
+    close(client);
+    close(server);
+    close(raw);
+}
+
 TEST_CASE(many_open_sockets)
 {
     // A process can't have more than 1024 file descriptors.

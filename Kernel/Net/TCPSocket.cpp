@@ -331,9 +331,6 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
     }
 
     if (flags & TCPFlags::ACK) {
-        m_last_ack_number_sent = m_ack_number;
-        m_last_ack_sent_time = TimeManagement::the().monotonic_time();
-        m_last_window_sent = window_size << window_scale;
         tcp_packet.set_ack_number(m_ack_number);
     }
 
@@ -381,6 +378,11 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
 
     // NOTE: Only do this once nothing can fail anymore, since the peer would wait for the missing part of the stream forever.
     m_sequence_number = next_sequence_number;
+    if (flags & TCPFlags::ACK) {
+        m_last_ack_number_sent = m_ack_number;
+        m_last_ack_sent_time = TimeManagement::the().monotonic_time();
+        m_last_window_sent = window_size << window_scale;
+    }
 
     m_packets_out++;
     m_bytes_out += buffer_size;
@@ -425,9 +427,19 @@ void TCPSocket::receive_tcp_packet(TCPPacket const& packet, u16 size)
             m_send_window_available.store(window > unacked_packets.size ? window - unacked_packets.size : 0);
             if (unacked_packets.packets.is_empty()) {
                 m_retransmit_attempts = 0;
-                if (!m_fin_is_pending)
+                if (window == 0) {
+                    if (!m_is_waiting_for_window) {
+                        m_is_waiting_for_window = true;
+                        m_window_probes = 0;
+                        m_last_retransmit_time = TimeManagement::the().monotonic_time();
+                    }
+                    enqueue_for_retransmit();
+                } else if (!m_fin_is_pending) {
                     dequeue_for_retransmit();
+                }
             }
+            if (window != 0)
+                m_is_waiting_for_window = false;
 
             dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket: receive_tcp_packet acknowledged {} packets", removed);
         });
@@ -755,8 +767,35 @@ void TCPSocket::dequeue_for_retransmit()
     });
 }
 
+void TCPSocket::probe_window()
+{
+    if (!first_is_one_of(m_state, State::Established, State::CloseWait)) {
+        // We can't send any more data.
+        m_is_waiting_for_window = false;
+        dequeue_for_retransmit();
+        return;
+    }
+
+    // The peer may take as long as it wants, so never give up. But ask less often after a while.
+    auto now = TimeManagement::the().monotonic_time();
+    if (m_last_retransmit_time > now - Duration::from_seconds(1ll << min(m_window_probes, 6u)))
+        return;
+    m_last_retransmit_time = now;
+    ++m_window_probes;
+
+    // The peer has to respond to a sequence number that it already acknowledged, and the response includes its current window.
+    --m_sequence_number;
+    (void)send_ack(true);
+    ++m_sequence_number;
+}
+
 void TCPSocket::retransmit_packets()
 {
+    if (m_is_waiting_for_window && !m_fin_is_pending && m_unacked_packets.with_shared([](auto const& unacked_packets) { return unacked_packets.packets.is_empty(); })) {
+        probe_window();
+        return;
+    }
+
     auto now = TimeManagement::the().monotonic_time();
 
     // RFC6298 says we should have at least one second between retransmits. According to

@@ -211,6 +211,7 @@ private:
 
     void enqueue_for_retransmit();
     void dequeue_for_retransmit();
+    void probe_window();
 
     static constexpr size_t receive_window_scale()
     {
@@ -264,6 +265,10 @@ private:
     static constexpr u32 maximum_retransmits = 5;
     MonotonicTime m_last_retransmit_time;
     u32 m_retransmit_attempts { 0 };
+
+    // The peer has no space for more data. It tells us once that changes, but that packet can get lost.
+    bool m_is_waiting_for_window { false };
+    u32 m_window_probes { 0 };
 
     // Default to maximum window size. receive_tcp_packet() will update from the
     // peer's advertised window size.
