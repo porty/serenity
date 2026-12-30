@@ -147,10 +147,11 @@ TEST_CASE(signals_are_not_lost_when_returning_from_a_handler)
     signal(SIGUSR2, SIG_DFL);
 }
 
-#if ARCH(X86_64)
+#if ARCH(X86_64) || ARCH(AARCH64)
 static u32 volatile s_signals_handled = 0;
 
-static void clobber_xmm_registers(int)
+#    if ARCH(X86_64)
+static void clobber_fpu_registers(int)
 {
     asm volatile(
         "pcmpeqd %%xmm0, %%xmm0\n"
@@ -159,7 +160,7 @@ static void clobber_xmm_registers(int)
 }
 
 // Keeps known values in the XMM registers until a signal arrives, and returns whether they are intact afterwards.
-static bool xmm_registers_survive_signal()
+static bool fpu_registers_survive_signal()
 {
     u64 const expected[2] = { 0x0123456789abcdef, 0xfedcba9876543210 };
     u64 xmm0 = 0;
@@ -181,11 +182,55 @@ static bool xmm_registers_survive_signal()
 
     return xmm0 == expected[0] && xmm15 == expected[1];
 }
+#    elif ARCH(AARCH64)
+static void clobber_fpu_registers(int)
+{
+    asm volatile(
+        "movi v0.16b, #0xff\n"
+        "movi v31.16b, #0xff\n"
+        "msr fpcr, xzr\n"
+        "msr fpsr, xzr\n" ::: "v0", "v31");
+    s_signals_handled = s_signals_handled + 1;
+}
+
+// Keeps known values in the vector and floating-point control registers until a signal arrives, and returns whether they are intact afterwards.
+static bool fpu_registers_survive_signal()
+{
+    u64 const expected[4] = { 0x0123456789abcdef, 0xfedcba9876543210, 0x0f1e2d3c4b5a6978, 0x8796a5b4c3d2e1f0 };
+    u64 vector_registers[4] = {};
+    u64 const expected_fpcr = 0b11 << 22; // Round towards zero
+    u64 const expected_fpsr = 0b10001;    // Inexact and invalid operation
+    u64 fpcr = 0;
+    u64 fpsr = 0;
+    u32 signals_handled_before = s_signals_handled;
+
+    asm volatile(
+        "ldr q0, [%[expected]]\n"
+        "ldr q31, [%[expected], #16]\n"
+        "msr fpcr, %[expected_fpcr]\n"
+        "msr fpsr, %[expected_fpsr]\n"
+        "1:\n"
+        "yield\n"
+        "ldr w9, [%[handled]]\n"
+        "cmp w9, %w[before]\n"
+        "b.eq 1b\n"
+        "mrs %[fpcr], fpcr\n"
+        "mrs %[fpsr], fpsr\n"
+        "msr fpcr, xzr\n"
+        "str q0, [%[vector_registers]]\n"
+        "str q31, [%[vector_registers], #16]\n"
+        : [fpcr] "=&r"(fpcr), [fpsr] "=&r"(fpsr)
+        : [expected] "r"(expected), [vector_registers] "r"(vector_registers), [expected_fpcr] "r"(expected_fpcr), [expected_fpsr] "r"(expected_fpsr), [before] "r"(signals_handled_before), [handled] "r"(&s_signals_handled)
+        : "cc", "memory", "x9", "v0", "v31");
+
+    return memcmp(vector_registers, expected, sizeof(expected)) == 0 && fpcr == expected_fpcr && fpsr == expected_fpsr;
+}
+#    endif
 
 TEST_CASE(fpu_state_is_preserved)
 {
     struct sigaction new_action {
-        { clobber_xmm_registers }, 0, 0
+        { clobber_fpu_registers }, 0, 0
     };
     EXPECT_EQ(sigaction(SIGUSR2, &new_action, nullptr), 0);
 
@@ -199,8 +244,8 @@ TEST_CASE(fpu_state_is_preserved)
     }
 
     for (size_t i = 0; i < 100; ++i) {
-        if (!xmm_registers_survive_signal()) {
-            FAIL("XMM registers were clobbered by a signal handler");
+        if (!fpu_registers_survive_signal()) {
+            FAIL("FPU registers were clobbered by a signal handler");
             break;
         }
     }
@@ -212,8 +257,12 @@ TEST_CASE(fpu_state_is_preserved)
 static void corrupt_saved_fpu_state(int, siginfo_t* info, void*)
 {
     // The kernel places the FPU state directly below the signal info.
-    // This also covers reserved bits in MXCSR and the XSAVE header.
+    // This also covers reserved bits in MXCSR and the XSAVE header, or in FPCR and FPSR.
+#    if ARCH(X86_64)
     static constexpr size_t FPU_STATE_SIZE = 832;
+#    elif ARCH(AARCH64)
+    static constexpr size_t FPU_STATE_SIZE = 528;
+#    endif
     memset(reinterpret_cast<u8*>(info) - FPU_STATE_SIZE, 0xff, FPU_STATE_SIZE);
 }
 
@@ -238,9 +287,15 @@ static NEVER_INLINE void return_with_truncated_stack(int)
     // Return to the signal trampoline with a stack that ends before the state that sigreturn wants to restore.
     auto* stack = static_cast<u8*>(mmap(nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0));
     VERIFY(stack != MAP_FAILED);
+#    if ARCH(X86_64)
     asm volatile(
         "movq %0, %%rsp\n"
         "jmp *%1\n" ::"r"(stack + PAGE_SIZE - 16), "r"(__builtin_return_address(0)));
+#    elif ARCH(AARCH64)
+    asm volatile(
+        "mov sp, %0\n"
+        "br %1\n" ::"r"(stack + PAGE_SIZE - 16), "r"(__builtin_return_address(0)));
+#    endif
     __builtin_unreachable();
 }
 

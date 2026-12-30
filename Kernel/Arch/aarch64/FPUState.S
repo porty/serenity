@@ -27,6 +27,10 @@ store_fpu_state:
     stp q26, q27, [x0, #(26 * 16)]
     stp q28, q29, [x0, #(28 * 16)]
     stp q30, q31, [x0, #(30 * 16)]
+    mrs x1, fpcr
+    mrs x2, fpsr
+    str x1, [x0, #(32 * 16)]
+    str x2, [x0, #(32 * 16 + 8)]
     ret
 
 .global load_fpu_state
@@ -48,4 +52,8 @@ load_fpu_state:
     ldp q26, q27, [x0, #(26 * 16)]
     ldp q28, q29, [x0, #(28 * 16)]
     ldp q30, q31, [x0, #(30 * 16)]
+    ldr x1, [x0, #(32 * 16)]
+    ldr x2, [x0, #(32 * 16 + 8)]
+    msr fpcr, x1
+    msr fpsr, x2
     ret
