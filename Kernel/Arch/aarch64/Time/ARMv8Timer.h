@@ -39,7 +39,7 @@ public:
 private:
     ARMv8Timer(InterruptNumber interrupt_number, u32 frequency);
 
-    static void start_timer(u32 delta);
+    static void set_compare(u64 compare);
 
     // ^IRQHandler
     bool handle_irq() override;

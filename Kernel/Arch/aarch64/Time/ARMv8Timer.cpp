@@ -21,7 +21,7 @@ ARMv8Timer::ARMv8Timer(InterruptNumber interrupt_number, u32 frequency)
 {
     m_interrupt_interval = m_frequency / OPTIMAL_TICKS_PER_SECOND_RATE;
 
-    start_timer(m_interrupt_interval);
+    set_compare(read_counter_raw() + m_interrupt_interval);
 }
 
 ErrorOr<NonnullLockRefPtr<ARMv8Timer>> ARMv8Timer::initialize(InterruptNumber interrupt_number, u32 frequency)
@@ -58,7 +58,12 @@ bool ARMv8Timer::handle_irq()
     if (Aarch64::CNTV_CTL_EL0::read().ISTATUS == 0)
         return false;
 
-    start_timer(m_interrupt_interval);
+    // Count from when this interrupt was due and not from now, since the ticks would otherwise get slower the later we handle them.
+    auto now = read_counter_raw();
+    auto next_compare = Aarch64::CNTV_CVAL_EL0::read().CompareValue + m_interrupt_interval;
+    if (next_compare <= now)
+        next_compare = now + m_interrupt_interval;
+    set_compare(next_compare);
 
     return true;
 }
@@ -73,10 +78,10 @@ u64 ARMv8Timer::read_counter_raw() const
     return Aarch64::CNTVCT_EL0::read().VirtualCount;
 }
 
-void ARMv8Timer::start_timer(u32 delta)
+void ARMv8Timer::set_compare(u64 compare)
 {
-    Aarch64::CNTV_TVAL_EL0::write(Aarch64::CNTV_TVAL_EL0 {
-        .TimerValue = delta,
+    Aarch64::CNTV_CVAL_EL0::write(Aarch64::CNTV_CVAL_EL0 {
+        .CompareValue = compare,
     });
 }
 

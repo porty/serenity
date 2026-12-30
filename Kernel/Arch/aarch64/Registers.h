@@ -571,28 +571,27 @@ struct alignas(u64) CNTPCT_EL0 {
 };
 static_assert(sizeof(CNTPCT_EL0) == 8);
 
-// https://developer.arm.com/documentation/ddi0595/2020-12/AArch64-Registers/CNTV-TVAL-EL0--Counter-timer-Virtual-Timer-TimerValue-register
-// CNTV_TVAL_EL0, Counter-timer Virtual Timer TimerValue register
-struct alignas(u64) CNTV_TVAL_EL0 {
-    u64 TimerValue : 32;
-    u64 : 32;
+// https://developer.arm.com/documentation/ddi0595/2020-12/AArch64-Registers/CNTV-CVAL-EL0--Counter-timer-Virtual-Timer-CompareValue-register
+// CNTV_CVAL_EL0, Counter-timer Virtual Timer CompareValue register
+struct alignas(u64) CNTV_CVAL_EL0 {
+    u64 CompareValue;
 
-    static inline CNTV_TVAL_EL0 read()
+    static inline CNTV_CVAL_EL0 read()
     {
-        CNTV_TVAL_EL0 timer_value;
+        CNTV_CVAL_EL0 compare_value;
 
-        asm volatile("mrs %[value], CNTV_TVAL_EL0"
-            : [value] "=r"(timer_value));
+        asm volatile("mrs %[value], CNTV_CVAL_EL0"
+            : [value] "=r"(compare_value));
 
-        return timer_value;
+        return compare_value;
     }
 
-    static inline void write(CNTV_TVAL_EL0 cntv_tval_el0)
+    static inline void write(CNTV_CVAL_EL0 cntv_cval_el0)
     {
-        asm volatile("msr CNTV_TVAL_EL0, %[value]" ::[value] "r"(cntv_tval_el0));
+        asm volatile("msr CNTV_CVAL_EL0, %[value]" ::[value] "r"(cntv_cval_el0));
     }
 };
-static_assert(sizeof(CNTV_TVAL_EL0) == 8);
+static_assert(sizeof(CNTV_CVAL_EL0) == 8);
 
 // https://developer.arm.com/documentation/ddi0595/2020-12/AArch64-Registers/CNTV-CTL-EL0--Counter-timer-Virtual-Timer-Control-register
 // CNTV_CTL_EL0, Counter-timer Virtual Timer Control register
