@@ -38,21 +38,14 @@ MutexProtected<IPv4Socket::List>& IPv4Socket::all_sockets()
     return *s_all_sockets;
 }
 
-ErrorOr<NonnullOwnPtr<DoubleBuffer>> IPv4Socket::try_create_receive_buffer()
-{
-    return DoubleBuffer::try_create("IPv4Socket: Receive buffer"sv, receive_buffer_size);
-}
-
 ErrorOr<NonnullRefPtr<Socket>> IPv4Socket::create(int type, int protocol)
 {
-    auto receive_buffer = TRY(IPv4Socket::try_create_receive_buffer());
-
     if (type == SOCK_STREAM)
-        return TRY(TCPSocket::try_create(protocol, move(receive_buffer)));
+        return TRY(TCPSocket::try_create(protocol));
     if (type == SOCK_DGRAM)
-        return TRY(UDPSocket::try_create(protocol, move(receive_buffer)));
+        return TRY(UDPSocket::try_create(protocol));
     if (type == SOCK_RAW) {
-        auto raw_socket = adopt_ref_if_nonnull(new (nothrow) IPv4Socket(type, protocol, move(receive_buffer), {}));
+        auto raw_socket = adopt_ref_if_nonnull(new (nothrow) IPv4Socket(type, protocol));
         if (raw_socket)
             return raw_socket.release_nonnull();
         return ENOMEM;
@@ -60,16 +53,11 @@ ErrorOr<NonnullRefPtr<Socket>> IPv4Socket::create(int type, int protocol)
     return EINVAL;
 }
 
-IPv4Socket::IPv4Socket(int type, int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer, OwnPtr<KBuffer> optional_scratch_buffer)
+IPv4Socket::IPv4Socket(int type, int protocol)
     : Socket(AF_INET, type, protocol)
-    , m_receive_buffer(move(receive_buffer))
-    , m_scratch_buffer(move(optional_scratch_buffer))
 {
     dbgln_if(IPV4_SOCKET_DEBUG, "IPv4Socket({}) created with type={}, protocol={}", this, type, protocol);
     m_buffer_mode = type == SOCK_STREAM ? BufferMode::Bytes : BufferMode::Packets;
-    if (m_buffer_mode == BufferMode::Bytes) {
-        VERIFY(m_scratch_buffer);
-    }
 
     all_sockets().with_exclusive([&](auto& table) {
         table.append(*this);
@@ -268,9 +256,7 @@ ErrorOr<size_t> IPv4Socket::receive_byte_buffered(OpenFileDescription& descripti
 {
     MutexLocker locker(mutex());
 
-    VERIFY(m_receive_buffer);
-
-    if (m_receive_buffer->is_empty()) {
+    if (m_receive_buffer.is_empty()) {
         if (protocol_is_disconnected())
             return 0;
         if (!blocking)
@@ -290,21 +276,18 @@ ErrorOr<size_t> IPv4Socket::receive_byte_buffered(OpenFileDescription& descripti
         }
     }
 
-    auto old_space = available_space_in_receive_buffer();
     ErrorOr<size_t> nreceived_or_error { 0 };
     if (flags & MSG_PEEK)
-        nreceived_or_error = m_receive_buffer->peek(buffer, buffer_length);
+        nreceived_or_error = m_receive_buffer.peek(buffer, buffer_length);
     else
-        nreceived_or_error = m_receive_buffer->read(buffer, buffer_length);
+        nreceived_or_error = m_receive_buffer.read(buffer, buffer_length);
 
     if (!nreceived_or_error.is_error() && nreceived_or_error.value() > 0 && !(flags & MSG_PEEK))
         Thread::current()->did_ipv4_socket_read(nreceived_or_error.value());
 
-    set_can_read(!m_receive_buffer->is_empty());
-    // A DoubleBuffer flip frees the write half. Announce the reopened
-    // window even if there is no more inbound traffic to acknowledge.
-    if (type() == SOCK_STREAM && available_space_in_receive_buffer() > old_space && !protocol_is_disconnected())
-        (void)static_cast<TCPSocket&>(*this).send_ack(true);
+    set_can_read(!m_receive_buffer.is_empty());
+    if (type() == SOCK_STREAM && !protocol_is_disconnected())
+        static_cast<TCPSocket&>(*this).send_window_update_if_needed();
     return nreceived_or_error;
 }
 
@@ -446,23 +429,18 @@ bool IPv4Socket::did_receive(IPv4Address const& source_address, u16 source_port,
     auto packet_size = packet.size();
 
     if (buffer_mode() == BufferMode::Bytes) {
-        VERIFY(m_receive_buffer);
-
-        size_t space_in_receive_buffer = m_receive_buffer->space_for_writing();
         auto payload_size = protocol_size(packet);
-        if (payload_size.is_error() || payload_size.value() > space_in_receive_buffer) {
+        if (payload_size.is_error() || payload_size.value() > m_receive_buffer.space_for_writing()) {
             dbgln("IPv4Socket({}): did_receive refusing packet since buffer is full.", this);
             VERIFY(m_can_read);
             return false;
         }
-        auto scratch_buffer = UserOrKernelBuffer::for_kernel_buffer(m_scratch_buffer->data());
-        auto nreceived_or_error = protocol_receive(packet, scratch_buffer, m_scratch_buffer->size(), 0);
-        if (nreceived_or_error.is_error())
+        // The payload is everything after the headers.
+        if (m_receive_buffer.write(packet.slice_from_end(payload_size.value())).is_error()) {
+            dbgln("IPv4Socket({}): did_receive unable to allocate storage for incoming data.", this);
             return false;
-        auto nwritten_or_error = m_receive_buffer->write(scratch_buffer, nreceived_or_error.value());
-        if (nwritten_or_error.is_error())
-            return false;
-        set_can_read(!m_receive_buffer->is_empty());
+        }
+        set_can_read(!m_receive_buffer.is_empty());
     } else {
         if (m_receive_queue.size() > 2000) {
             dbgln("IPv4Socket({}): did_receive refusing packet since queue is full.", this);
@@ -888,7 +866,7 @@ ErrorOr<void> IPv4Socket::ioctl(OpenFileDescription&, unsigned request, Userspac
     case FIONREAD: {
         int readable = 0;
         if (buffer_mode() == BufferMode::Bytes) {
-            readable = static_cast<int>(m_receive_buffer->immediately_readable());
+            readable = static_cast<int>(m_receive_buffer.used_space());
         } else {
             if (m_receive_queue.size() != 0u) {
                 readable = static_cast<int>(TRY(protocol_size(m_receive_queue.first().data->bytes())));
@@ -923,12 +901,7 @@ void IPv4Socket::set_can_read(bool value)
 
 void IPv4Socket::drop_receive_buffer()
 {
-    m_receive_buffer = nullptr;
-}
-
-void IPv4Socket::drop_scratch_buffer()
-{
-    m_scratch_buffer = nullptr;
+    m_receive_buffer.clear();
 }
 
 }

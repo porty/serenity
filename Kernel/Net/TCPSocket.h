@@ -24,7 +24,7 @@ class TCPSocket final : public IPv4Socket {
 public:
     static void for_each(Function<void(TCPSocket const&)>);
     static ErrorOr<void> try_for_each(Function<ErrorOr<void>(TCPSocket const&)>);
-    static ErrorOr<NonnullRefPtr<TCPSocket>> try_create(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer);
+    static ErrorOr<NonnullRefPtr<TCPSocket>> try_create(int protocol);
     virtual ~TCPSocket() override;
 
     virtual bool unref() const override;
@@ -151,6 +151,8 @@ public:
 
     ErrorOr<void> send_ack(bool allow_duplicate = false);
     ErrorOr<void> send_tcp_packet(u16 flags, UserOrKernelBuffer const* = nullptr, size_t = 0, RoutingDecision* = nullptr);
+    // Tells the peer that it can send more, if reading from the receive buffer made enough of a difference.
+    void send_window_update_if_needed();
     void receive_tcp_packet(TCPPacket const&, u16 size);
 
     bool should_delay_next_ack() const;
@@ -188,12 +190,11 @@ protected:
     void set_direction(Direction direction) { m_direction = direction; }
 
 private:
-    explicit TCPSocket(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer, NonnullOwnPtr<KBuffer> scratch_buffer);
+    explicit TCPSocket(int protocol);
     virtual StringView class_name() const override { return "TCPSocket"sv; }
 
     virtual void shut_down_for_writing() override;
 
-    virtual ErrorOr<size_t> protocol_receive(ReadonlyBytes raw_ipv4_packet, UserOrKernelBuffer& buffer, size_t buffer_size, int flags) override;
     virtual ErrorOr<size_t> protocol_send(UserOrKernelBuffer const&, size_t) override;
     virtual ErrorOr<void> protocol_connect(OpenFileDescription&) override;
     virtual ErrorOr<size_t> protocol_size(ReadonlyBytes raw_ipv4_packet) override;
@@ -213,7 +214,7 @@ private:
 
     static constexpr size_t receive_window_scale()
     {
-        auto buffer_size_bit_length = AK::log2(receive_buffer_size) + 1;
+        auto buffer_size_bit_length = AK::log2(ReceiveBuffer::maximum_capacity) + 1;
         if (buffer_size_bit_length < 16)
             return 0;
         return buffer_size_bit_length - 16;
@@ -254,6 +255,8 @@ private:
 
     u32 m_last_ack_number_sent { 0 };
     MonotonicTime m_last_ack_sent_time;
+    // What we announced along with that ACK, in bytes.
+    size_t m_last_window_sent { 0 };
 
     static constexpr Duration maximum_segment_lifetime = Duration::from_seconds(120);
 

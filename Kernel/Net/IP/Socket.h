@@ -9,11 +9,11 @@
 #include <AK/HashMap.h>
 #include <AK/SetOnce.h>
 #include <AK/SinglyLinkedList.h>
-#include <Kernel/Library/DoubleBuffer.h>
 #include <Kernel/Library/KBuffer.h>
 #include <Kernel/Locking/MutexProtected.h>
 #include <Kernel/Net/IP/IPv4.h>
 #include <Kernel/Net/IP/SocketTuple.h>
+#include <Kernel/Net/ReceiveBuffer.h>
 #include <Kernel/Net/Socket.h>
 
 namespace Kernel {
@@ -69,9 +69,7 @@ public:
     BufferMode buffer_mode() const { return m_buffer_mode; }
 
 protected:
-    static constexpr size_t receive_buffer_size = 256 * KiB;
-
-    IPv4Socket(int type, int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer, OwnPtr<KBuffer> optional_scratch_buffer);
+    IPv4Socket(int type, int protocol);
     virtual StringView class_name() const override { return "IPv4Socket"sv; }
 
     void set_bound() { m_bound.set(); }
@@ -90,12 +88,10 @@ protected:
     void set_local_address(IPv4Address address) { m_local_address = address; }
     void set_peer_address(IPv4Address address) { m_peer_address = address; }
 
-    static ErrorOr<NonnullOwnPtr<DoubleBuffer>> try_create_receive_buffer();
     void drop_receive_buffer();
-    void drop_scratch_buffer();
-    bool has_unread_data() const { return m_receive_buffer && !m_receive_buffer->is_empty(); }
+    bool has_unread_data() const { return !m_receive_buffer.is_empty(); }
 
-    size_t available_space_in_receive_buffer() const { return m_receive_buffer ? m_receive_buffer->space_for_writing() : 0; }
+    size_t available_space_in_receive_buffer() const { return m_receive_buffer.space_for_writing(); }
 
 private:
     virtual bool is_ipv4() const override { return true; }
@@ -121,7 +117,8 @@ private:
 
     SinglyLinkedList<ReceivedPacket, CountingSizeCalculationPolicy> m_receive_queue;
 
-    OwnPtr<DoubleBuffer> m_receive_buffer;
+    // Only used with BufferMode::Bytes, like m_receive_queue is only used with BufferMode::Packets.
+    ReceiveBuffer m_receive_buffer;
 
     u16 m_local_port { 0 };
     u16 m_peer_port { 0 };
@@ -134,8 +131,6 @@ private:
     bool m_can_read { false };
 
     BufferMode m_buffer_mode { BufferMode::Packets };
-
-    OwnPtr<KBuffer> m_scratch_buffer;
 
     IntrusiveListNode<IPv4Socket> m_list_node;
 

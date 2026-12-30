@@ -81,10 +81,6 @@ void TCPSocket::set_state(State new_state)
         if (is_shut_down_for_reading())
             drop_receive_buffer();
 
-        // The scratch buffer is only used for incoming data, and the peer can't send any more of that. There can be thousands of
-        // sockets in this state, which would use up the kernel's address space.
-        drop_scratch_buffer();
-
         // NOTE: The network task closes the socket after that, see close_expired_sockets(). A timer can't do that, since closing and
         //       destroying a socket can block.
         m_time_wait_deadline = TimeManagement::the().monotonic_time() + maximum_segment_lifetime;
@@ -192,8 +188,7 @@ ErrorOr<NonnullRefPtr<TCPSocket>> TCPSocket::try_create_client(IPv4Address const
         if (table.contains(tuple))
             return EEXIST;
 
-        auto receive_buffer = TRY(try_create_receive_buffer());
-        auto client = TRY(TCPSocket::try_create(protocol(), move(receive_buffer)));
+        auto client = TRY(TCPSocket::try_create(protocol()));
 
         client->set_setup_state(SetupState::InProgress);
         client->set_local_address(new_local_address);
@@ -227,8 +222,8 @@ void TCPSocket::release_for_accept(NonnullRefPtr<TCPSocket> socket)
     [[maybe_unused]] auto rc = queue_connection_from(move(socket));
 }
 
-TCPSocket::TCPSocket(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer, NonnullOwnPtr<KBuffer> scratch_buffer)
-    : IPv4Socket(SOCK_STREAM, protocol, move(receive_buffer), move(scratch_buffer))
+TCPSocket::TCPSocket(int protocol)
+    : IPv4Socket(SOCK_STREAM, protocol)
     , m_last_ack_sent_time(TimeManagement::the().monotonic_time())
     , m_last_retransmit_time(TimeManagement::the().monotonic_time())
     , m_time_wait_deadline(TimeManagement::the().monotonic_time())
@@ -242,11 +237,9 @@ TCPSocket::~TCPSocket()
     dbgln_if(TCP_SOCKET_DEBUG, "~TCPSocket in state {}", to_string(state()));
 }
 
-ErrorOr<NonnullRefPtr<TCPSocket>> TCPSocket::try_create(int protocol, NonnullOwnPtr<DoubleBuffer> receive_buffer)
+ErrorOr<NonnullRefPtr<TCPSocket>> TCPSocket::try_create(int protocol)
 {
-    // Note: Scratch buffer is only used for SOCK_STREAM sockets.
-    auto scratch_buffer = TRY(KBuffer::try_create_with_size("TCPSocket: Scratch buffer"sv, 65536));
-    return adopt_nonnull_ref_or_enomem(new (nothrow) TCPSocket(protocol, move(receive_buffer), move(scratch_buffer)));
+    return adopt_nonnull_ref_or_enomem(new (nothrow) TCPSocket(protocol));
 }
 
 ErrorOr<size_t> TCPSocket::protocol_size(ReadonlyBytes raw_ipv4_packet)
@@ -254,17 +247,6 @@ ErrorOr<size_t> TCPSocket::protocol_size(ReadonlyBytes raw_ipv4_packet)
     auto& ipv4_packet = *reinterpret_cast<IPv4Packet const*>(raw_ipv4_packet.data());
     auto& tcp_packet = *static_cast<TCPPacket const*>(ipv4_packet.payload());
     return raw_ipv4_packet.size() - sizeof(IPv4Packet) - tcp_packet.header_size();
-}
-
-ErrorOr<size_t> TCPSocket::protocol_receive(ReadonlyBytes raw_ipv4_packet, UserOrKernelBuffer& buffer, size_t buffer_size, [[maybe_unused]] int flags)
-{
-    auto& ipv4_packet = *reinterpret_cast<IPv4Packet const*>(raw_ipv4_packet.data());
-    auto& tcp_packet = *static_cast<TCPPacket const*>(ipv4_packet.payload());
-    size_t payload_size = raw_ipv4_packet.size() - sizeof(IPv4Packet) - tcp_packet.header_size();
-    dbgln_if(TCP_SOCKET_DEBUG, "payload_size {}, will it fit in {}?", payload_size, buffer_size);
-    VERIFY(buffer_size >= payload_size);
-    SOCKET_TRY(buffer.write(tcp_packet.payload(), payload_size));
-    return payload_size;
 }
 
 ErrorOr<size_t> TCPSocket::protocol_send(UserOrKernelBuffer const& data, size_t data_length)
@@ -294,6 +276,21 @@ ErrorOr<void> TCPSocket::send_ack(bool allow_duplicate)
     return send_tcp_packet(TCPFlags::ACK);
 }
 
+void TCPSocket::send_window_update_if_needed()
+{
+    // The peer has used up some of the last window since then.
+    size_t received_since_last_ack = m_ack_number - m_last_ack_number_sent;
+    auto current_window = m_last_window_sent - min(received_since_last_ack, m_last_window_sent);
+
+    auto maximum_window = m_window_scaling_supported ? ReceiveBuffer::maximum_capacity : static_cast<size_t>(NumericLimits<u16>::max());
+    auto possible_window = min(available_space_in_receive_buffer(), maximum_window);
+
+    // Avoid sending lots of small updates, since the peer would respond with lots of small packets. There will be a big enough
+    // difference at some point if the window is small, since the application can read everything that is left in the buffer.
+    if (possible_window >= current_window * 2 && possible_window >= current_window + maximum_window / 4)
+        (void)send_ack(true);
+}
+
 ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* payload, size_t payload_size, RoutingDecision* user_routing_decision)
 {
     auto adapter = bound_interface().with([](auto& bound_device) -> RefPtr<NetworkAdapter> { return bound_device; });
@@ -319,10 +316,9 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
     VERIFY(local_port());
     tcp_packet.set_source_port(local_port());
     tcp_packet.set_destination_port(peer_port());
-    auto window_size = available_space_in_receive_buffer();
-    if ((flags & TCPFlags::SYN) == 0 && m_window_scaling_supported)
-        window_size >>= receive_window_scale();
-    tcp_packet.set_window_size(min(window_size, NumericLimits<u16>::max()));
+    auto window_scale = (flags & TCPFlags::SYN) == 0 && m_window_scaling_supported ? receive_window_scale() : 0;
+    auto window_size = min(available_space_in_receive_buffer() >> window_scale, NumericLimits<u16>::max());
+    tcp_packet.set_window_size(window_size);
     tcp_packet.set_sequence_number(m_sequence_number);
     tcp_packet.set_data_offset(tcp_header_size / sizeof(u32));
     tcp_packet.set_flags(flags);
@@ -337,6 +333,7 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
     if (flags & TCPFlags::ACK) {
         m_last_ack_number_sent = m_ack_number;
         m_last_ack_sent_time = TimeManagement::the().monotonic_time();
+        m_last_window_sent = window_size << window_scale;
         tcp_packet.set_ack_number(m_ack_number);
     }
 

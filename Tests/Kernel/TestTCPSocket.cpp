@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibCore/File.h>
@@ -14,7 +15,10 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static constexpr u16 port = 1337;
 
@@ -362,4 +366,207 @@ TEST_CASE(end_of_stream_after_packet_loss)
 TEST_CASE(end_of_stream_after_packet_loss_with_other_direction_closed)
 {
     expect_end_of_stream_after_packet_loss(true);
+}
+
+struct Connection {
+    int client { -1 };
+    int server { -1 };
+};
+
+static Connection connect_over_loopback()
+{
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    socklen_t size = sizeof(address);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    VERIFY(listen(listener, 1) == 0);
+    VERIFY(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+
+    Connection connection;
+    connection.client = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(connect(connection.client, reinterpret_cast<sockaddr*>(&address), size) == 0);
+    connection.server = accept(listener, nullptr, nullptr);
+    VERIFY(connection.server >= 0);
+    close(listener);
+    return connection;
+}
+
+static u8 byte_of_stream(size_t position)
+{
+    // Not a multiple of any power of two, so that misplaced blocks don't go unnoticed.
+    return (position * 7 + position / 251) & 0xff;
+}
+
+struct Transfer {
+    int fd;
+    size_t size;
+    size_t maximum_chunk;
+};
+
+static void* send_stream(void* argument)
+{
+    auto& transfer = *static_cast<Transfer*>(argument);
+    auto chunk = MUST(ByteBuffer::create_uninitialized(transfer.maximum_chunk));
+    size_t sent = 0;
+    size_t chunk_size = 1;
+    while (sent < transfer.size) {
+        chunk_size = min((chunk_size * 5 + 3) % transfer.maximum_chunk + 1, transfer.size - sent);
+        for (size_t i = 0; i < chunk_size; ++i)
+            chunk[i] = byte_of_stream(sent + i);
+        auto nwritten = write(transfer.fd, chunk.data(), chunk_size);
+        VERIFY(nwritten > 0);
+        sent += nwritten;
+    }
+    VERIFY(shutdown(transfer.fd, SHUT_WR) == 0);
+    return nullptr;
+}
+
+static void transfer_and_compare(size_t size, size_t maximum_write, size_t maximum_read)
+{
+    auto [client, server] = connect_over_loopback();
+    Transfer transfer { client, size, maximum_write };
+    pthread_t thread;
+    VERIFY(pthread_create(&thread, nullptr, send_stream, &transfer) == 0);
+
+    auto chunk = MUST(ByteBuffer::create_uninitialized(maximum_read));
+    size_t received = 0;
+    size_t chunk_size = 1;
+    size_t wrong_bytes = 0;
+    for (size_t iteration = 0;; ++iteration) {
+        chunk_size = (chunk_size * 11 + 7) % maximum_read + 1;
+        pollfd pfd { server, POLLIN, 0 };
+        int rc = poll(&pfd, 1, 10'000);
+        EXPECT_EQ(rc, 1);
+        if (rc != 1)
+            break;
+
+        // Peeking must not have an effect on what comes next.
+        if (iteration % 3 == 0) {
+            auto npeeked = recv(server, chunk.data(), chunk_size, MSG_PEEK);
+            VERIFY(npeeked >= 0);
+            for (ssize_t i = 0; i < npeeked; ++i)
+                wrong_bytes += chunk[i] != byte_of_stream(received + i);
+        }
+
+        auto nread = read(server, chunk.data(), chunk_size);
+        VERIFY(nread >= 0);
+        if (nread == 0)
+            break;
+        for (ssize_t i = 0; i < nread; ++i)
+            wrong_bytes += chunk[i] != byte_of_stream(received + i);
+        received += nread;
+    }
+    EXPECT_EQ(received, size);
+    EXPECT_EQ(wrong_bytes, 0u);
+
+    // Don't leave the thread waiting for space if the above failed.
+    close(server);
+    if (received == size)
+        VERIFY(pthread_join(thread, nullptr) == 0);
+    close(client);
+}
+
+TEST_CASE(stream_contents)
+{
+    transfer_and_compare(8 * MiB, 100'000, 100'000);
+    // The receive buffer is always (almost) full.
+    transfer_and_compare(4 * MiB, 200'000, 3'000);
+    // The receive buffer is always (almost) empty.
+    transfer_and_compare(1 * MiB, 700, 300'000);
+}
+
+TEST_CASE(full_receive_buffer)
+{
+    auto [client, server] = connect_over_loopback();
+    auto fill = [&] {
+        static u8 buffer[10'000];
+        size_t sent = 0;
+        pollfd pfd { client, POLLOUT, 0 };
+        while (poll(&pfd, 1, 300) == 1) {
+            auto nwritten = send(client, buffer, sizeof(buffer), MSG_DONTWAIT);
+            if (nwritten < 0) {
+                EXPECT_EQ(errno, EAGAIN);
+                break;
+            }
+            sent += nwritten;
+        }
+        return sent;
+    };
+    auto readable = [&] {
+        int value = -1;
+        EXPECT_EQ(ioctl(server, FIONREAD, &value), 0);
+        return static_cast<size_t>(value);
+    };
+
+    EXPECT_EQ(readable(), 0u);
+    auto sent = fill();
+    EXPECT(sent >= 64 * KiB);
+    EXPECT_EQ(readable(), sent);
+
+    // The peer has to find out that there is space again, even though we don't send anything.
+    for (size_t round = 0; round < 3; ++round) {
+        auto buffer = MUST(ByteBuffer::create_uninitialized(sent));
+        size_t received = 0;
+        while (received < sent) {
+            auto nread = read(server, buffer.data(), min<size_t>(sent - received, 1'000));
+            VERIFY(nread > 0);
+            received += nread;
+        }
+        EXPECT_EQ(readable(), 0u);
+        sent = fill();
+        EXPECT(sent >= 64 * KiB);
+        EXPECT_EQ(readable(), sent);
+    }
+    close(client);
+    close(server);
+}
+
+TEST_CASE(many_open_sockets)
+{
+    // A process can't have more than 1024 file descriptors.
+    constexpr size_t process_count = 5;
+    constexpr size_t connections_per_process = 450;
+    int ready[2];
+    int done[2];
+    VERIFY(pipe(ready) == 0);
+    VERIFY(pipe(done) == 0);
+
+    for (size_t i = 0; i < process_count; ++i) {
+        pid_t pid = fork();
+        VERIFY(pid >= 0);
+        if (pid != 0)
+            continue;
+        close(done[1]);
+
+        Vector<Connection> connections;
+        for (size_t j = 0; j < connections_per_process; ++j)
+            connections.append(connect_over_loopback());
+        VERIFY(write(ready[1], "x", 1) == 1);
+
+        // Wait until all of the sockets exist, and then use them.
+        char byte;
+        VERIFY(read(done[0], &byte, 1) == 0);
+        for (auto [client, server] : connections) {
+            VERIFY(write(client, "y", 1) == 1);
+            VERIFY(read(server, &byte, 1) == 1);
+            VERIFY(byte == 'y');
+        }
+        _exit(0);
+    }
+
+    close(ready[1]);
+    size_t ready_count = 0;
+    char byte;
+    while (read(ready[0], &byte, 1) == 1)
+        if (++ready_count == process_count)
+            break;
+    EXPECT_EQ(ready_count, process_count);
+    close(done[1]);
+    for (size_t i = 0; i < process_count; ++i) {
+        int status = 0;
+        VERIFY(wait(&status) > 0);
+        EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    close(ready[0]);
+    close(done[0]);
 }

@@ -289,6 +289,7 @@ set(KERNEL_SOURCES
     Net/NetworkAdapter.cpp
     Net/NetworkTask.cpp
     Net/NetworkingManagement.cpp
+    Net/ReceiveBuffer.cpp
     Net/Routing.cpp
     Net/Socket.cpp
     Net/TCPSocket.cpp
