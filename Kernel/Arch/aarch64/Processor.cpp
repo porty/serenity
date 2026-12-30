@@ -390,7 +390,9 @@ extern "C" void enter_thread_context(Thread* from_thread, Thread* to_thread)
 
     Processor::set_current_thread(*to_thread);
 
-    Processor::store_fpu_state(from_thread->fpu_state());
+    // NOTE: exec() switches to the thread that is already running, after resetting its FPU state.
+    if (from_thread != to_thread)
+        Processor::store_fpu_state(from_thread->fpu_state());
 
     auto& from_regs = from_thread->regs();
     auto& to_regs = to_thread->regs();
