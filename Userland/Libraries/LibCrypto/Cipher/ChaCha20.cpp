@@ -6,6 +6,7 @@
 
 #include <AK/ByteReader.h>
 #include <AK/Endian.h>
+#include <AK/Memory.h>
 #include <LibCrypto/Cipher/ChaCha20.h>
 
 namespace Crypto::Cipher {
@@ -53,39 +54,6 @@ ChaCha20::ChaCha20(ReadonlyBytes key, ReadonlyBytes nonce, u32 initial_counter)
     }
 }
 
-// https://datatracker.ietf.org/doc/html/rfc7539#section-2.3
-void ChaCha20::generate_block()
-{
-    // Copy the current state into the block
-    memcpy(m_block, m_state, 16 * sizeof(u32));
-
-    // ChaCha20 runs 20 rounds, alternating between "column rounds" and "diagonal rounds".
-    // Each round consists of four quarter-rounds
-    for (u32 i = 0; i < 20; i += 2) {
-        // Column rounds
-        do_quarter_round(m_block[0], m_block[4], m_block[8], m_block[12]);
-        do_quarter_round(m_block[1], m_block[5], m_block[9], m_block[13]);
-        do_quarter_round(m_block[2], m_block[6], m_block[10], m_block[14]);
-        do_quarter_round(m_block[3], m_block[7], m_block[11], m_block[15]);
-
-        // Diagonal rounds
-        do_quarter_round(m_block[0], m_block[5], m_block[10], m_block[15]);
-        do_quarter_round(m_block[1], m_block[6], m_block[11], m_block[12]);
-        do_quarter_round(m_block[2], m_block[7], m_block[8], m_block[13]);
-        do_quarter_round(m_block[3], m_block[4], m_block[9], m_block[14]);
-    }
-
-    // At the end of 20 rounds, we add the original input words to the output words,
-    for (u32 i = 0; i < 16; i++) {
-        m_block[i] += m_state[i];
-    }
-
-    // and serialize the result by sequencing the words one-by-one in little-endian order.
-    for (u32 i = 0; i < 16; i++) {
-        m_block[i] = AK::convert_between_host_and_little_endian(m_block[i]);
-    }
-}
-
 ALWAYS_INLINE static void rotl(u32& x, u32 n)
 {
     x = (x << n) | (x >> (32 - n));
@@ -111,6 +79,61 @@ void ChaCha20::do_quarter_round(u32& a, u32& b, u32& c, u32& d)
     rotl(b, 7);
 }
 
+// https://datatracker.ietf.org/doc/html/rfc7539#section-2.3
+void ChaCha20::generate_block()
+{
+    // Work on a local copy of the current state, since the compiler can keep more of that in registers.
+    u32 block[16];
+    memcpy(block, m_state, sizeof(block));
+
+    // ChaCha20 runs 20 rounds, alternating between "column rounds" and "diagonal rounds".
+    // Each round consists of four quarter-rounds
+    for (u32 i = 0; i < 20; i += 2) {
+        // Column rounds
+        do_quarter_round(block[0], block[4], block[8], block[12]);
+        do_quarter_round(block[1], block[5], block[9], block[13]);
+        do_quarter_round(block[2], block[6], block[10], block[14]);
+        do_quarter_round(block[3], block[7], block[11], block[15]);
+
+        // Diagonal rounds
+        do_quarter_round(block[0], block[5], block[10], block[15]);
+        do_quarter_round(block[1], block[6], block[11], block[12]);
+        do_quarter_round(block[2], block[7], block[8], block[13]);
+        do_quarter_round(block[3], block[4], block[9], block[14]);
+    }
+
+    // At the end of 20 rounds, we add the original input words to the output words,
+    for (u32 i = 0; i < 16; i++) {
+        block[i] += m_state[i];
+    }
+
+    // and serialize the result by sequencing the words one-by-one in little-endian order.
+    for (u32 i = 0; i < 16; i++) {
+        m_block[i] = AK::convert_between_host_and_little_endian(block[i]);
+    }
+}
+
+void ChaCha20::increment_block_counter()
+{
+    // Increment the block counter, and carry over to block 13
+    m_state[12]++;
+    if (m_state[12] == 0) {
+        m_state[13]++;
+    }
+}
+
+void ChaCha20::key_stream(Bytes output)
+{
+    while (!output.is_empty()) {
+        generate_block();
+        increment_block_counter();
+
+        auto size = min(output.size(), sizeof(m_block));
+        memcpy(output.data(), m_block, size);
+        output = output.slice(size);
+    }
+}
+
 void ChaCha20::run_cipher(ReadonlyBytes input, Bytes output)
 {
     size_t offset = 0;
@@ -120,12 +143,7 @@ void ChaCha20::run_cipher(ReadonlyBytes input, Bytes output)
             // Generate a new XOR block
             generate_block();
 
-            // Increment the block counter, and carry over to block 13
-            m_state[12]++;
-            if (m_state[12] == 0) {
-                m_state[13]++;
-            }
-
+            increment_block_counter();
             block_offset = 0;
         }
 

@@ -19,12 +19,15 @@ public:
 
     void encrypt(ReadonlyBytes input, Bytes output);
     void decrypt(ReadonlyBytes input, Bytes output);
+    // Fills the output with what would otherwise be combined with the plaintext. Unused bytes of the last block are lost.
+    void key_stream(Bytes output);
     void generate_block();
     ReadonlyBytes block() const { return { m_block, 64 }; }
 
 private:
     void run_cipher(ReadonlyBytes input, Bytes output);
-    ALWAYS_INLINE void do_quarter_round(u32& a, u32& b, u32& c, u32& d);
+    void increment_block_counter();
+    ALWAYS_INLINE static void do_quarter_round(u32& a, u32& b, u32& c, u32& d);
 
     u32 m_state[16] {};
     u32 m_block[16] {};

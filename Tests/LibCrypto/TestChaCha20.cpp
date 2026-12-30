@@ -138,3 +138,26 @@ TEST_CASE(test_vector_3)
 
     test_chacha20(key, nonce, initial_block_counter, plaintext, ciphertext);
 }
+
+TEST_CASE(key_stream)
+{
+    Array<u8, 32> key;
+    for (size_t i = 0; i < key.size(); ++i)
+        key[i] = i;
+    Array<u8, 12> nonce { 1, 2, 3 };
+    Array<u8, 1000> zeroes = {};
+
+    // The block counter overflows for some of these.
+    for (u32 initial_block_counter : { 0u, 7u, NumericLimits<u32>::max() - 3 }) {
+        for (size_t size : { 0, 1, 63, 64, 65, 128, 1000 }) {
+            Array<u8, 1000> expected = {};
+            Crypto::Cipher::ChaCha20 cipher(key, nonce, initial_block_counter);
+            cipher.encrypt(zeroes.span().trim(size), expected);
+
+            Array<u8, 1000> actual = {};
+            Crypto::Cipher::ChaCha20 cipher2(key, nonce, initial_block_counter);
+            cipher2.key_stream(actual.span().trim(size));
+            EXPECT_EQ(actual, expected);
+        }
+    }
+}
