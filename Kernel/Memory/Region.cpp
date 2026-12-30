@@ -524,12 +524,45 @@ void Region::remap_impl(ShouldLockVMObject should_lock_vmobject)
     }
 }
 
+void Region::release_empty_page_tables(size_t end_page)
+{
+    VERIFY(m_page_directory->get_lock().is_locked_by_current_processor());
+    // See unmap_with_locks_held() for why this needs to flush the TLBs first.
+    Array<RefPtr<PhysicalRAMPage>, 32> released_page_tables;
+    size_t released_page_table_count = 0;
+    size_t first_unflushed_page = 0;
+    auto flush_and_release_page_tables = [&](size_t end) {
+        if (released_page_table_count == 0)
+            return;
+        MemoryManager::flush_tlb(m_page_directory, vaddr_from_page_index(first_unflushed_page), end - first_unflushed_page);
+        for (auto& page_table : released_page_tables)
+            page_table = nullptr;
+        released_page_table_count = 0;
+        first_unflushed_page = end;
+    };
+
+    for (size_t page_index = 0; page_index < end_page;) {
+        auto page_vaddr = vaddr_from_page_index(page_index);
+        size_t next_page_index = min(end_page, page_index + 512 - (page_vaddr.get() / PAGE_SIZE) % 512);
+        // This doesn't release page tables that are in use.
+        if (auto* pte = MM.pte(*m_page_directory, page_vaddr); pte && pte->is_null()) {
+            if (auto page_table = MM.release_pte(*m_page_directory, page_vaddr, MemoryManager::IsLastPTERelease::Yes)) {
+                released_page_tables[released_page_table_count++] = move(page_table);
+                if (released_page_table_count == released_page_tables.size())
+                    flush_and_release_page_tables(next_page_index);
+            }
+        }
+        page_index = next_page_index;
+    }
+    flush_and_release_page_tables(end_page);
+}
+
 ErrorOr<void> Region::change_access(Access access)
 {
     // The page tables may not exist yet if the region wasn't accessible. Allocate them before changing anything, since we wouldn't
     // be able to go back otherwise.
     // NOTE: They can't go away again before we use them, since that takes unmapping something in the same address space.
-    if (m_page_directory && has_flag(access, Access::ReadWrite)) {
+    if (m_page_directory && has_any_flag(access, Access::ReadWrite)) {
         MM.prepare_for_allocating_page_tables(page_count() / 512 + 2);
 
         SpinlockLocker page_lock(m_page_directory->get_lock());
@@ -537,8 +570,10 @@ ErrorOr<void> Region::change_access(Access access)
             auto page_vaddr = vaddr_from_page_index(page_index);
             if (page_index != 0 && (page_vaddr.get() / PAGE_SIZE) % 512 != 0)
                 continue;
-            if (!MM.ensure_pte(*m_page_directory, page_vaddr))
+            if (!MM.ensure_pte(*m_page_directory, page_vaddr)) {
+                release_empty_page_tables(page_index);
                 return ENOMEM;
+            }
         }
     }
 

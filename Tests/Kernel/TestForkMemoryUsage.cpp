@@ -136,7 +136,9 @@ TEST_CASE(not_enough_memory_for_page_tables)
         }
         munmap(spare, 1 * MiB);
 
-        bool did_fail = mprotect(memory, size, PROT_READ | PROT_WRITE) == -1 && errno == ENOMEM;
+        bool did_fail = true;
+        for (int protection : { PROT_READ, PROT_WRITE, PROT_READ | PROT_WRITE })
+            did_fail &= mprotect(memory, size, protection) == -1 && errno == ENOMEM;
         for (auto bytes : ballast)
             munmap(bytes.data(), bytes.size());
         if (!did_fail) {

@@ -277,6 +277,7 @@ private:
     void flush_instruction_cache_if_needed(size_t page_index, PhysicalRAMPage&, ShouldLockVMObject);
 
     void remap_impl(ShouldLockVMObject should_lock_vmobject);
+    void release_empty_page_tables(size_t end_page);
 
     LockRefPtr<PageDirectory> m_page_directory;
     VirtualRange m_range;
