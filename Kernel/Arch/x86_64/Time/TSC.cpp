@@ -39,6 +39,8 @@ TSC::TSC(TimeSource& calibration_reference)
 
 u64 TSC::read_counter_raw() const
 {
+    // RDTSC could otherwise execute before the instructions in front of it.
+    asm volatile("lfence" ::: "memory");
     return read_tsc();
 }
 

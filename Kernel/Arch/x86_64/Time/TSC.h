@@ -24,6 +24,8 @@ public:
 
     virtual u64 read_counter_raw() const override;
     virtual u64 frequency() const override { return m_frequency; }
+    // We never set CR4.TSD, so programs can use RDTSC.
+    virtual TimePageCounter userspace_counter() const override { return TimePageCounter::X86TSC; }
 
 private:
     u64 m_frequency { 0 };

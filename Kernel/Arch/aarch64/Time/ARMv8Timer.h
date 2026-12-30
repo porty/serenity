@@ -33,6 +33,7 @@ public:
     virtual bool supports_mode(TimerMode mode) const override { return mode == TimerMode::OneShot; }
 
     virtual u64 read_counter_raw() const override;
+    virtual TimePageCounter userspace_counter() const override { return TimePageCounter::ARMv8VirtualCounter; }
 
     virtual void disable() override;
 

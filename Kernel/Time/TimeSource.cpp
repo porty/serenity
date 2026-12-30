@@ -21,18 +21,20 @@ u64 TimeSource::read_counter()
     return (wraps << 32) | raw;
 }
 
-u64 TimeSource::update_time(u64& seconds_since_boot, u32& ticks_this_second, bool query_only)
+u64 TimeSource::update_time(u64& seconds_since_boot, u64& ticks_this_second, bool query_only)
 {
     // Should only be called by the time keeper interrupt handler!
     u64 current_value = read_counter();
 
-    u64 delta_ticks = m_counter_drift;
-    if (current_value >= m_counter_last_read)
-        delta_ticks += current_value - m_counter_last_read;
-    else
-        delta_ticks += (NumericLimits<u64>::max() - m_counter_last_read + 1) + current_value;
+    // The counters of different CPUs can be slightly apart, so this one may still be behind the last value we read.
+    // That is not a wrap around, and time must not go backwards either.
+    if (current_value < m_counter_last_read && m_counter_last_read - current_value < frequency())
+        current_value = m_counter_last_read;
 
-    u64 ticks_since_last_second = static_cast<u64>(ticks_this_second) + delta_ticks;
+    // NOTE: This is also correct if the counter wrapped around.
+    u64 delta_ticks = m_counter_drift + (current_value - m_counter_last_read);
+
+    u64 ticks_since_last_second = ticks_this_second + delta_ticks;
     seconds_since_boot += ticks_since_last_second / frequency();
     ticks_this_second = ticks_since_last_second % frequency();
 
@@ -41,7 +43,8 @@ u64 TimeSource::update_time(u64& seconds_since_boot, u32& ticks_this_second, boo
         m_counter_last_read = current_value;
     }
 
-    return (delta_ticks * 1'000'000'000ull) / frequency();
+    // Multiplying all of the ticks at once would overflow after a few seconds.
+    return (delta_ticks / frequency()) * 1'000'000'000ull + (delta_ticks % frequency()) * 1'000'000'000ull / frequency();
 }
 
 void TimeSource::add_drift(u64 drift)

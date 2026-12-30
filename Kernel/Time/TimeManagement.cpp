@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Fences.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/Singleton.h>
 #include <AK/StdLibExtras.h>
@@ -118,7 +119,7 @@ MonotonicTime TimeManagement::monotonic_time(TimePrecision precision)
 {
     // This is the time when last updated by an interrupt.
     u64 seconds;
-    u32 ticks;
+    u64 ticks;
 
     u32 update_iteration;
     do {
@@ -128,10 +129,13 @@ MonotonicTime TimeManagement::monotonic_time(TimePrecision precision)
 
         if (precision == TimePrecision::Precise)
             m_time_source->update_time(seconds, ticks, true);
-    } while (update_iteration != m_update2.load(AK::MemoryOrder::memory_order_acquire));
+
+        // Finish reading before checking whether an update started in the meantime.
+        atomic_thread_fence(AK::MemoryOrder::memory_order_acquire);
+    } while (update_iteration != m_update2.load(AK::MemoryOrder::memory_order_relaxed));
 
     VERIFY(ticks < m_time_source->frequency());
-    u64 ns = ((u64)ticks * 1000000000ull) / m_time_source->frequency();
+    u64 ns = (ticks * 1000000000ull) / m_time_source->frequency();
     VERIFY(ns < 1000000000ull);
     return MonotonicTime::from_hardware_time({}, seconds, ns);
 }
@@ -144,7 +148,8 @@ UnixDateTime TimeManagement::epoch_time(TimePrecision) const
     do {
         update_iteration = m_update1.load(AK::MemoryOrder::memory_order_acquire);
         time = m_epoch_time;
-    } while (update_iteration != m_update2.load(AK::MemoryOrder::memory_order_acquire));
+        atomic_thread_fence(AK::MemoryOrder::memory_order_acquire);
+    } while (update_iteration != m_update2.load(AK::MemoryOrder::memory_order_relaxed));
     return time;
 }
 
@@ -208,7 +213,8 @@ UnixDateTime TimeManagement::boot_time()
 
 Duration TimeManagement::clock_resolution() const
 {
-    long nanoseconds_per_tick = 1'000'000'000 / m_time_source->frequency();
+    // The counter can tick more than once per nanosecond, but a resolution of 0 would be nonsense.
+    long nanoseconds_per_tick = max(1'000'000'000 / m_time_source->frequency(), 1);
     return Duration::from_nanoseconds(nanoseconds_per_tick);
 }
 
@@ -321,16 +327,24 @@ UNMAP_AFTER_INIT void TimeManagement::probe_and_set_riscv64_hardware_timers()
 void TimeManagement::update_time()
 {
     // NOTE: m_seconds_since_boot and m_ticks_this_second are only ever updated from here!
-    u32 update_iteration = m_update2.fetch_add(1, AK::MemoryOrder::memory_order_acquire);
+    u32 update_iteration = m_update2.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
+    // Readers that see any of the changes below also have to see the new value of m_update2.
+    atomic_thread_fence(AK::MemoryOrder::memory_order_release);
     auto delta_ns = m_time_source->update_time(m_seconds_since_boot, m_ticks_this_second, false);
     // TODO: Apply m_remaining_epoch_time_adjustment
     m_epoch_time += Duration::from_nanoseconds(delta_ns);
     m_update1.store(update_iteration + 1, AK::MemoryOrder::memory_order_release);
 
     auto& page = *reinterpret_cast<TimePage*>(m_time_page_region->vaddr().as_ptr());
-    update_iteration = AK::atomic_fetch_add(&page.update2, 1u, AK::MemoryOrder::memory_order_acquire);
+    update_iteration = AK::atomic_fetch_add(&page.update2, 1u, AK::MemoryOrder::memory_order_relaxed);
+    atomic_thread_fence(AK::MemoryOrder::memory_order_release);
     page.clocks[CLOCK_REALTIME_COARSE] = m_epoch_time.to_timespec();
     page.clocks[CLOCK_MONOTONIC_COARSE] = monotonic_time(TimePrecision::Coarse).time_since_start({}).to_timespec();
+    page.counter = m_time_source->userspace_counter();
+    page.counter_last_read = m_time_source->counter_last_read();
+    page.seconds_since_boot = m_seconds_since_boot;
+    page.ticks_this_second = m_ticks_this_second;
+    page.counter_frequency = m_time_source->frequency();
     AK::atomic_store(&page.update1, update_iteration + 1u, AK::MemoryOrder::memory_order_release);
 }
 

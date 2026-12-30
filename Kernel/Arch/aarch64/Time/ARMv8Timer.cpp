@@ -34,6 +34,12 @@ ErrorOr<NonnullLockRefPtr<ARMv8Timer>> ARMv8Timer::initialize(InterruptNumber in
     ctl.ENABLE = 1;
     Aarch64::CNTV_CTL_EL0::write(ctl);
 
+    // Let programs read the virtual counter, but nothing else. See userspace_counter().
+    // NOTE: This register exists once per CPU.
+    Aarch64::CNTKCTL_EL1 kernel_control = {};
+    kernel_control.EL0VCTEN = 1;
+    Aarch64::CNTKCTL_EL1::write(kernel_control);
+
     timer->enable_irq();
 
     s_the = &timer.leak_ref();
@@ -75,6 +81,8 @@ void ARMv8Timer::disable()
 
 u64 ARMv8Timer::read_counter_raw() const
 {
+    // The CPU could otherwise read the counter before executing the instructions in front of this.
+    asm volatile("isb" ::: "memory");
     return Aarch64::CNTVCT_EL0::read().VirtualCount;
 }
 

@@ -635,6 +635,27 @@ struct alignas(u64) CNTVCT_EL0 {
 };
 static_assert(sizeof(CNTVCT_EL0) == 8);
 
+// https://developer.arm.com/documentation/ddi0595/2021-06/AArch64-Registers/CNTKCTL-EL1--Counter-timer-Kernel-Control-register
+// CNTKCTL_EL1, Counter-timer Kernel Control register
+struct alignas(u64) CNTKCTL_EL1 {
+    u64 EL0PCTEN : 1;
+    u64 EL0VCTEN : 1;
+    u64 EVNTEN : 1;
+    u64 EVNTDIR : 1;
+    u64 EVNTI : 4;
+    u64 EL0VTEN : 1;
+    u64 EL0PTEN : 1;
+    u64 : 7;
+    u64 EVNTIS : 1;
+    u64 : 46;
+
+    static inline void write(CNTKCTL_EL1 control)
+    {
+        asm volatile("msr CNTKCTL_EL1, %[value]\nisb" ::[value] "r"(control));
+    }
+};
+static_assert(sizeof(CNTKCTL_EL1) == 8);
+
 // https://developer.arm.com/documentation/ddi0595/2021-06/AArch64-Registers/TCR-EL1--Translation-Control-Register--EL1-
 // Translation Control Register
 struct alignas(u64) TCR_EL1 {

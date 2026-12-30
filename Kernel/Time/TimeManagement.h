@@ -91,7 +91,7 @@ private:
     // Variables between m_update1 and m_update2 are synchronized
     // FIXME: Replace m_update1 and m_update2 with a SpinlockLocker
     Atomic<u32> m_update1 { 0 };
-    u32 m_ticks_this_second { 0 };
+    u64 m_ticks_this_second { 0 };
     u64 m_seconds_since_boot { 0 };
     UnixDateTime m_epoch_time {};
     Duration m_remaining_epoch_time_adjustment {};

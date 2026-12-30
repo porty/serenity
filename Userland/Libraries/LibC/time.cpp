@@ -527,9 +527,15 @@ int clock_gettime(clockid_t clock_id, struct timespec* ts)
             do {
                 update_iteration = AK::atomic_load(&kernel_time_page->update1, AK::memory_order_acquire);
                 *ts = kernel_time_page->clocks[clock_id];
-            } while (update_iteration != AK::atomic_load(&kernel_time_page->update2, AK::memory_order_acquire));
+                atomic_thread_fence(AK::memory_order_acquire);
+            } while (update_iteration != AK::atomic_load(&kernel_time_page->update2, AK::memory_order_relaxed));
             return 0;
         }
+    }
+
+    if (ts && (clock_id == CLOCK_MONOTONIC || clock_id == CLOCK_MONOTONIC_RAW)) {
+        if (auto* kernel_time_page = get_kernel_time_page(); kernel_time_page && Kernel::time_page_read_monotonic(*kernel_time_page, *ts))
+            return 0;
     }
 
     int rc = syscall(SC_clock_gettime, clock_id, ts);

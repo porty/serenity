@@ -54,6 +54,7 @@ set(LIBTEST_BASED_SOURCES
     TestPtrace.cpp
     TestKernelAlarm.cpp
     TestKernelFilePermissions.cpp
+    TestClock.cpp
     TestDiskReadWithSignals.cpp
     TestExecWithThreads.cpp
     TestFutexRequeue.cpp
@@ -103,6 +104,7 @@ foreach(libtest_source IN LISTS LIBTEST_BASED_SOURCES)
     serenity_test("${libtest_source}" Kernel LIBS LibSystem)
 endforeach()
 
+target_link_libraries(TestClock PRIVATE LibThreading)
 target_link_libraries(TestPageFaultRace PRIVATE LibThreading)
 target_sources(TestTimeSource PRIVATE ../../Kernel/Time/TimeSource.cpp)
 
