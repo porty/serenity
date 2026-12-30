@@ -29,12 +29,12 @@ FileSystem::~FileSystem()
 
 ErrorOr<void> FileSystem::prepare_to_unmount(Inode& mount_guest_inode)
 {
-    return m_attach_count.with([&](auto& attach_count) -> ErrorOr<void> {
-        dbgln_if(VFS_DEBUG, "VFS: File system {} (id {}) is attached {} time(s)", class_name(), m_fsid.value(), attach_count);
-        if (attach_count == 1)
-            return prepare_to_clear_last_mount(mount_guest_inode);
-        return {};
-    });
+    // NOTE: prepare_to_clear_last_mount() can block, so it must not be called with the attach count locked.
+    auto attach_count = m_attach_count.with([](auto& attach_count) { return attach_count; });
+    dbgln_if(VFS_DEBUG, "VFS: File system {} (id {}) is attached {} time(s)", class_name(), m_fsid.value(), attach_count);
+    if (attach_count == 1)
+        return prepare_to_clear_last_mount(mount_guest_inode);
+    return {};
 }
 
 FileSystem::DirectoryEntryView::DirectoryEntryView(StringView n, InodeIdentifier i, u8 ft)

@@ -242,13 +242,18 @@ ErrorOr<void> VirtualFileSystem::copy_mount(Custody& original_custody, VFSRootCo
     if (&original_custody.inode() != &original_custody.inode().fs().root_inode())
         return EINVAL;
 
-    TRY(destination_context.add_new_mount(VFSRootContext::DoBindMount::No, original_custody.inode(), new_mount_point, flags));
-    return {};
+    // NOTE: Locking this list prevents the filesystem from being unmounted for the last time while we are adding a mount.
+    return s_details->file_backed_file_systems_list.with_exclusive([&](auto&) -> ErrorOr<void> {
+        return destination_context.add_new_mount(VFSRootContext::DoBindMount::No, original_custody.inode(), new_mount_point, flags);
+    });
 }
 
 ErrorOr<void> VirtualFileSystem::bind_mount(VFSRootContext& context, Custody& source, Custody& mount_point, int flags)
 {
-    return context.add_new_mount(VFSRootContext::DoBindMount::Yes, source.inode(), mount_point, flags);
+    // NOTE: Locking this list prevents the filesystem from being unmounted for the last time while we are adding a mount.
+    return s_details->file_backed_file_systems_list.with_exclusive([&](auto&) -> ErrorOr<void> {
+        return context.add_new_mount(VFSRootContext::DoBindMount::Yes, source.inode(), mount_point, flags);
+    });
 }
 
 ErrorOr<void> VirtualFileSystem::remount(VFSRootContext& context, Custody& mount_point, int new_flags)
@@ -284,10 +289,9 @@ ErrorOr<void> VirtualFileSystem::unmount(VFSRootContext& context, Custody& mount
     return unmount(context, guest_inode, custody_path->view());
 }
 
-ErrorOr<void> VirtualFileSystem::remove_mount(Mount& mount, FileBackedFileSystem::List& file_backed_fs_list)
+void VirtualFileSystem::remove_mount(Mount& mount, FileBackedFileSystem::List& file_backed_fs_list)
 {
     NonnullRefPtr<FileSystem> fs = mount.guest_fs();
-    TRY(fs->prepare_to_unmount(mount.guest()));
     fs->mounted_count().with([&](auto& mounted_count) {
         VERIFY(mounted_count > 0);
         if (mounted_count == 1) {
@@ -305,7 +309,6 @@ ErrorOr<void> VirtualFileSystem::remove_mount(Mount& mount, FileBackedFileSystem
         }
     });
     Mount::delete_mount_from_list(mount);
-    return {};
 }
 
 ErrorOr<void> VirtualFileSystem::unmount(VFSRootContext& context, Inode& guest_inode, StringView custody_path)

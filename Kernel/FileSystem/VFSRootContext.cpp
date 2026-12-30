@@ -174,25 +174,36 @@ ErrorOr<void> VFSRootContext::do_full_teardown(Badge<PowerStateSwitchTask>)
 
 ErrorOr<void> VFSRootContext::unmount(FileBackedFileSystem::List& file_backed_file_systems_list, Inode& guest_inode, StringView custody_path)
 {
-    return m_details.with([&](auto& details) -> ErrorOr<void> {
-        bool did_unmount = false;
+    auto find_mount = [&](Details& details) -> ErrorOr<Mount*> {
         for (auto& mount : details.mounts) {
             if (&mount.guest() != &guest_inode)
                 continue;
             auto mountpoint_path = TRY(mount.absolute_path());
-            if (custody_path != mountpoint_path->view())
-                continue;
+            if (custody_path == mountpoint_path->view())
+                return &mount;
+        }
+        dbgln("VFSRootContext: Nothing mounted on inode {}", guest_inode.identifier());
+        return ENODEV;
+    };
 
-            TRY(VFSRootContext::validate_mount_not_immutable_while_being_used(details, mount));
-            dbgln("VFSRootContext({}): Unmounting {}...", id(), custody_path);
-            TRY(VirtualFileSystem::remove_mount(mount, file_backed_file_systems_list));
-            did_unmount = true;
-            break;
-        }
-        if (!did_unmount) {
-            dbgln("VFSRootContext: Nothing mounted on inode {}", guest_inode.identifier());
-            return ENODEV;
-        }
+    // NOTE: These also have to outlive the mount, so that they are not destroyed while we are holding a spinlock.
+    NonnullRefPtr<FileSystem> guest_fs = guest_inode.fs();
+    NonnullRefPtr<Inode> guest = guest_inode;
+
+    TRY(m_details.with([&](auto& details) -> ErrorOr<void> {
+        auto* mount = TRY(find_mount(details));
+        TRY(VFSRootContext::validate_mount_not_immutable_while_being_used(details, *mount));
+        return {};
+    }));
+
+    // NOTE: This can write to the disk, so we can't hold a spinlock here. The mount can't go away in the meantime, and there can't be
+    //       new mounts of the same filesystem either, because our caller has locked the list of file-backed filesystems.
+    dbgln("VFSRootContext({}): Unmounting {}...", id(), custody_path);
+    TRY(guest_fs->prepare_to_unmount(guest));
+
+    return m_details.with([&](auto& details) -> ErrorOr<void> {
+        auto* mount = TRY(find_mount(details));
+        VirtualFileSystem::remove_mount(*mount, file_backed_file_systems_list);
 
         // NOTE: The VFSRootContext mount table is not empty and we
         // successfully deleted the desired mount from it, so return
