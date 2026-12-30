@@ -8,6 +8,7 @@
 #pragma once
 
 #include <AK/EnumBits.h>
+#include <AK/HashMap.h>
 #include <AK/IntrusiveList.h>
 #include <AK/IntrusiveRedBlackTree.h>
 #include <AK/SetOnce.h>
@@ -112,7 +113,10 @@ public:
 
     PageFaultResponse handle_fault(PageFault const&);
 
-    ErrorOr<NonnullOwnPtr<Region>> try_clone();
+    // Splitting a region leaves behind several regions with the same VMObject. This keeps track of the
+    // VMObjects that were already cloned, so that the clones of these regions share a VMObject as well.
+    using ClonedVMObjects = HashMap<VMObject const*, LockRefPtr<VMObject>>;
+    ErrorOr<NonnullOwnPtr<Region>> try_clone(ClonedVMObjects&);
 
     [[nodiscard]] bool contains(VirtualAddress vaddr) const
     {

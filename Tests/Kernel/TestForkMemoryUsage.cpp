@@ -89,3 +89,44 @@ TEST_CASE(page_tables_of_inaccessible_memory)
     // One set of page tables needs 512 pages for each of the two mappings.
     EXPECT(memory_statistic("physical_allocated"sv) < pages_before + 256);
 }
+
+TEST_CASE(many_regions_with_the_same_vmobject)
+{
+    // Changing the protection of every other page splits this into many regions. If every one of them
+    // needed its own copy of the whole mapping, we would need 16 GiB.
+    constexpr size_t page_count = 2048;
+    constexpr size_t size = page_count * PAGE_SIZE;
+    auto* memory = allocate(size, PROT_READ | PROT_WRITE);
+    for (size_t i = 0; i < page_count; ++i)
+        memory[i * PAGE_SIZE] = i;
+    for (size_t i = 0; i < page_count; i += 2)
+        EXPECT_EQ(mprotect(memory + i * PAGE_SIZE, PAGE_SIZE, PROT_READ), 0);
+
+    auto contents_are = [&](u8 offset) {
+        for (size_t i = 0; i < page_count; ++i) {
+            if (memory[i * PAGE_SIZE] != static_cast<u8>(i + (i % 2 ? offset : 0)))
+                return false;
+        }
+        return true;
+    };
+    auto add_to_writable_pages = [&](u8 offset) {
+        for (size_t i = 1; i < page_count; i += 2)
+            memory[i * PAGE_SIZE] += offset;
+    };
+
+    fork_and_wait([&] {
+        add_to_writable_pages(1);
+        pid_t pid = fork();
+        if (pid == 0) {
+            add_to_writable_pages(1);
+            _exit(contents_are(2) ? 0 : 1);
+        }
+        int status = 0;
+        bool grandchild_succeeded = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        return grandchild_succeeded && contents_are(1);
+    });
+    EXPECT(contents_are(0));
+    add_to_writable_pages(3);
+    EXPECT(contents_are(3));
+    munmap(memory, size);
+}

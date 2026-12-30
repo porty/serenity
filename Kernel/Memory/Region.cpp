@@ -110,7 +110,7 @@ ErrorOr<NonnullOwnPtr<Region>> Region::create_unplaced(NonnullLockRefPtr<VMObjec
     return adopt_nonnull_own_or_enomem(new (nothrow) Region(move(vmobject), offset_in_vmobject, move(name), access, memory_type, shared));
 }
 
-ErrorOr<NonnullOwnPtr<Region>> Region::try_clone()
+ErrorOr<NonnullOwnPtr<Region>> Region::try_clone(ClonedVMObjects& cloned_vmobjects)
 {
     VERIFY(Process::has_current());
 
@@ -136,7 +136,13 @@ ErrorOr<NonnullOwnPtr<Region>> Region::try_clone()
     if (vmobject().is_inode())
         VERIFY(vmobject().is_private_inode());
 
-    auto vmobject_clone = TRY(vmobject().try_clone());
+    LockRefPtr<VMObject> vmobject_clone;
+    if (auto it = cloned_vmobjects.find(&vmobject()); it != cloned_vmobjects.end()) {
+        vmobject_clone = it->value;
+    } else {
+        vmobject_clone = TRY(vmobject().try_clone());
+        TRY(cloned_vmobjects.try_set(&vmobject(), vmobject_clone));
+    }
 
     // Set up a COW region. The parent (this) region becomes COW as well!
     if (is_writable())
@@ -147,7 +153,7 @@ ErrorOr<NonnullOwnPtr<Region>> Region::try_clone()
         clone_region_name = TRY(m_name->try_clone());
 
     auto clone_region = TRY(Region::try_create_user_accessible(
-        m_range, move(vmobject_clone), m_offset_in_vmobject, move(clone_region_name), access(), m_memory_type, m_shared));
+        m_range, vmobject_clone.release_nonnull(), m_offset_in_vmobject, move(clone_region_name), access(), m_memory_type, m_shared));
 
     if (m_stack) {
         VERIFY(vmobject().is_anonymous());
