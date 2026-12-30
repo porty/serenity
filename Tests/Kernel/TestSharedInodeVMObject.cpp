@@ -89,6 +89,42 @@ TEST_CASE(writeback_while_other_processes_use_the_mapping)
     EXPECT_EQ(close(fd), 0);
 }
 
+#if ARCH(AARCH64) || ARCH(X86_64)
+TEST_CASE(execute_code_written_through_another_mapping)
+{
+    // This is what running the output of a linker looks like. The instruction cache can still contain what was in the same physical
+    // page before, and nobody but the kernel knows that the page is going to be executed.
+    char path[] = "/home/anon/execute-test.XXXXXX";
+    int fd = mkstemp(path);
+    VERIFY(fd >= 0);
+    VERIFY(unlink(path) == 0);
+    VERIFY(ftruncate(fd, PAGE_SIZE) == 0);
+
+    auto* writable_mapping = static_cast<u32*>(mmap(nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    VERIFY(writable_mapping != MAP_FAILED);
+
+    size_t stale_count = 0;
+    for (u16 i = 0; i < 1000; ++i) {
+#    if ARCH(AARCH64)
+        writable_mapping[0] = 0x52800000 | (i << 5); // mov w0, #i
+        writable_mapping[1] = 0xd65f03c0;            // ret
+#    else
+        writable_mapping[0] = 0xb8 | (i << 8); // mov eax, i
+        writable_mapping[1] = 0xc300;          // ret
+#    endif
+        auto* executable_mapping = mmap(nullptr, PAGE_SIZE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        VERIFY(executable_mapping != MAP_FAILED);
+        if (reinterpret_cast<int (*)()>(executable_mapping)() != i)
+            ++stale_count;
+        VERIFY(munmap(executable_mapping, PAGE_SIZE) == 0);
+    }
+    EXPECT_EQ(stale_count, 0u);
+
+    EXPECT_EQ(munmap(writable_mapping, PAGE_SIZE), 0);
+    EXPECT_EQ(close(fd), 0);
+}
+#endif
+
 static u8* first_mmap = nullptr;
 static u8* second_mmap = nullptr;
 size_t const buf_len = 0x1000;

@@ -267,6 +267,8 @@ private:
     [[nodiscard]] bool map_individual_page_impl(size_t page_index, PhysicalAddress);
     [[nodiscard]] bool map_individual_page_impl(size_t page_index, PhysicalAddress, bool readable, bool writeable, ShouldLockVMObject);
 
+    void flush_instruction_cache_if_needed(size_t page_index, PhysicalRAMPage&, ShouldLockVMObject);
+
     void remap_impl(ShouldLockVMObject should_lock_vmobject);
 
     LockRefPtr<PageDirectory> m_page_directory;

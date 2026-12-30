@@ -45,6 +45,10 @@ public:
     bool is_shared_zero_page() const;
     bool is_lazy_committed_page() const;
 
+    // Whether instructions can be fetched from this page without flushing the instruction cache first.
+    bool is_instruction_cache_coherent() const { return m_instruction_cache_coherent; }
+    void set_instruction_cache_coherent(bool coherent) { m_instruction_cache_coherent = coherent; }
+
 private:
     explicit PhysicalRAMPage(MayReturnToFreeList may_return_to_freelist);
     ~PhysicalRAMPage() = default;
@@ -53,6 +57,7 @@ private:
 
     mutable Atomic<u32> m_ref_count { 1 };
     MayReturnToFreeList m_may_return_to_freelist { MayReturnToFreeList::Yes };
+    bool m_instruction_cache_coherent { false };
 };
 
 struct PhysicalPageEntry {

@@ -236,10 +236,31 @@ bool Region::should_dirty_on_write(size_t page_index, ShouldLockVMObject should_
     return is_not_dirty(page_index);
 }
 
+void Region::flush_instruction_cache_if_needed(size_t page_index, PhysicalRAMPage& page, ShouldLockVMObject should_lock_vmobject)
+{
+    // Some architectures require an explicit synchronization operation after writing to memory that will be executed.
+    // This is required even if no instructions were previously fetched from that (physical) memory location,
+    // because some systems have an I-cache that is not coherent with the D-cache,
+    // resulting in the I-cache being filled with old values if the contents of the D-cache aren't written back yet.
+    // The page can also have been filled or modified through a mapping that isn't executable.
+    if (page.is_instruction_cache_coherent())
+        return;
+
+    // A dirty page can still be modified through another mapping, so we have to do this again the next time it's mapped.
+    page.set_instruction_cache_coherent(should_dirty_on_write(page_index, should_lock_vmobject));
+
+    InterruptDisabler disabler;
+    auto* ptr = MM.quickmap_page(page);
+    Processor::flush_instruction_cache(VirtualAddress { ptr }, PAGE_SIZE);
+    MM.unquickmap_page();
+}
+
 bool Region::map_individual_page_impl(size_t page_index, RefPtr<PhysicalRAMPage> page, ShouldLockVMObject should_lock_vmobject, bool readable, bool writeable)
 {
     if (!page)
         return map_individual_page_impl(page_index, {}, false, false, should_lock_vmobject);
+    if (is_executable() && vmobject().is_inode())
+        flush_instruction_cache_if_needed(page_index, *page, should_lock_vmobject);
     return map_individual_page_impl(page_index, page->paddr(), readable, writeable && !page->is_shared_zero_page() && !page->is_lazy_committed_page(), should_lock_vmobject);
 }
 
@@ -763,15 +784,6 @@ PageFaultResponse Region::handle_inode_fault(size_t page_index_in_region, bool m
         InterruptDisabler disabler;
         u8* dest_ptr = MM.quickmap_page(*new_physical_page);
         memcpy(dest_ptr, page_buffer, PAGE_SIZE);
-
-        if (is_executable()) {
-            // Some architectures require an explicit synchronization operation after writing to memory that will be executed.
-            // This is required even if no instructions were previously fetched from that (physical) memory location,
-            // because some systems have an I-cache that is not coherent with the D-cache,
-            // resulting in the I-cache being filled with old values if the contents of the D-cache aren't written back yet.
-            Processor::flush_instruction_cache(VirtualAddress { dest_ptr }, PAGE_SIZE);
-        }
-
         MM.unquickmap_page();
     }
 

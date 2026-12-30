@@ -60,6 +60,10 @@ void InodeVMObject::set_page_dirty(size_t page_index, bool is_dirty)
 {
     VERIFY(m_lock.is_locked());
     m_dirty_pages.set(page_index, is_dirty);
+
+    // Dirty pages can be modified without us noticing.
+    if (auto& page = m_physical_pages[page_index])
+        page->set_instruction_cache_coherent(false);
 }
 
 int InodeVMObject::release_all_clean_pages()
