@@ -803,7 +803,7 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
         return;
     case TCPSocket::State::LastAck:
         // Only the ACK of our FIN closes the connection. Before that the peer can still acknowledge data.
-        if (tcp_packet.has_rst() || (tcp_packet.has_ack() && tcp_packet.ack_number() == socket->sequence_number())) {
+        if (tcp_packet.has_rst() || socket->is_fin_acknowledged_by(tcp_packet)) {
             socket->set_state(TCPSocket::State::Closed);
             return;
         }
@@ -817,7 +817,7 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
             socket->set_state(TCPSocket::State::Closed);
             return;
         }
-        if (tcp_packet.has_ack() && tcp_packet.ack_number() == socket->sequence_number())
+        if (socket->is_fin_acknowledged_by(tcp_packet))
             socket->set_state(TCPSocket::State::FinWait2);
         if (tcp_packet.sequence_number() != socket->ack_number()) {
             (void)socket->send_ack(true);
@@ -845,7 +845,7 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
             socket->set_state(TCPSocket::State::Closed);
             return;
         }
-        if (tcp_packet.has_ack() && tcp_packet.ack_number() == socket->sequence_number()) {
+        if (socket->is_fin_acknowledged_by(tcp_packet)) {
             socket->set_state(TCPSocket::State::TimeWait);
             return;
         }
@@ -872,8 +872,10 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
         socket->set_duplicate_acks(0);
 
         if (tcp_packet.has_fin()) {
-            if (payload_size != 0)
-                socket->did_receive(ipv4_packet.source(), tcp_packet.source_port(), { &ipv4_packet, sizeof(IPv4Packet) + ipv4_packet.payload_size() }, packet_timestamp);
+            // Don't acknowledge anything if there is no space for the data. The peer sends it again, including the FIN.
+            if (payload_size != 0 && !socket->is_shut_down_for_reading()
+                && !socket->did_receive(ipv4_packet.source(), tcp_packet.source_port(), { &ipv4_packet, sizeof(IPv4Packet) + ipv4_packet.payload_size() }, packet_timestamp))
+                return;
 
             socket->set_ack_number(tcp_packet.sequence_number() + payload_size + 1);
             send_delayed_tcp_ack(*socket);
@@ -900,7 +902,11 @@ void retransmit_tcp_packets()
     TCPSocket::sockets_for_retransmit().for_each_shared([&](auto const& socket) {
         // We ignore allocation failures above the first 16 guaranteed socket slots, as
         // we will just retransmit their packets the next time around
-        (void)sockets.try_append(socket);
+        if (sockets.try_ensure_capacity(sockets.size() + 1).is_error())
+            return;
+        // The last reference may already be gone. The destructor waits for us before it removes the socket from this list.
+        if (socket.try_ref())
+            sockets.unchecked_append(adopt_ref(const_cast<TCPSocket&>(socket)));
     });
 
     for (auto& socket : sockets) {

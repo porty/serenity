@@ -102,6 +102,18 @@ void TCPSocket::do_state_closed()
     if (m_originator)
         release_to_originator();
 
+    // There is nobody left to send these to.
+    m_fin_is_pending = false;
+    m_unacked_packets.with_exclusive([&](auto& unacked_packets) {
+        while (!unacked_packets.packets.is_empty()) {
+            auto packet = unacked_packets.packets.take_first();
+            if (auto adapter = packet.adapter.strong_ref())
+                adapter->release_packet_buffer(*packet.buffer);
+        }
+        unacked_packets.size = 0;
+        dequeue_for_retransmit();
+    });
+
     closing_sockets().with_exclusive([&](auto& table) {
         table.remove(tuple());
     });
@@ -328,11 +340,9 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
         tcp_packet.set_ack_number(m_ack_number);
     }
 
-    if (flags & (TCPFlags::SYN | TCPFlags::FIN)) {
-        ++m_sequence_number;
-    } else {
-        m_sequence_number += payload_size;
-    }
+    auto next_sequence_number = m_sequence_number + static_cast<u32>(payload_size);
+    if (flags & (TCPFlags::SYN | TCPFlags::FIN))
+        ++next_sequence_number;
 
     u8* next_option = packet->buffer->data() + ipv4_payload_offset + sizeof(TCPPacket);
     if (has_mss_option) {
@@ -355,7 +365,7 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
     if (expect_ack) {
         bool append_failed { false };
         m_unacked_packets.with_exclusive([&](auto& unacked_packets) {
-            auto result = unacked_packets.packets.try_append({ m_sequence_number, packet, ipv4_payload_offset, *routing_decision.adapter });
+            auto result = unacked_packets.packets.try_append({ next_sequence_number, packet, ipv4_payload_offset, *routing_decision.adapter });
             if (result.is_error()) {
                 dbgln("TCPSocket: Dropped outbound packet because try_append() failed");
                 append_failed = true;
@@ -366,9 +376,14 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
             m_send_window_available.store(available > payload_size ? available - payload_size : 0);
             enqueue_for_retransmit();
         });
-        if (append_failed)
+        if (append_failed) {
+            routing_decision.adapter->release_packet_buffer(*packet);
             return set_so_error(ENOMEM);
+        }
     }
+
+    // NOTE: Only do this once nothing can fail anymore, since the peer would wait for the missing part of the stream forever.
+    m_sequence_number = next_sequence_number;
 
     m_packets_out++;
     m_bytes_out += buffer_size;
@@ -381,7 +396,8 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
 
 void TCPSocket::receive_tcp_packet(TCPPacket const& packet, u16 size)
 {
-    if (packet.has_ack()) {
+    // Ignore acknowledgements of something that we haven't sent yet.
+    if (packet.has_ack() && !is_sequence_number_before(m_sequence_number, packet.ack_number())) {
         u32 ack_number = packet.ack_number();
 
         dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket: receive_tcp_packet: {}", ack_number);
@@ -396,7 +412,7 @@ void TCPSocket::receive_tcp_packet(TCPPacket const& packet, u16 size)
 
                 dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket: iterate: {}", packet.ack_number);
 
-                if (packet.ack_number <= ack_number) {
+                if (!is_sequence_number_before(ack_number, packet.ack_number)) {
                     auto& tcp_packet = *reinterpret_cast<TCPPacket*>(packet.buffer->buffer->data() + packet.ipv4_payload_offset);
                     auto payload_size = packet.buffer->buffer->data() + packet.buffer->buffer->size() - (u8*)tcp_packet.payload();
                     unacked_packets.size -= payload_size;
@@ -412,7 +428,8 @@ void TCPSocket::receive_tcp_packet(TCPPacket const& packet, u16 size)
             m_send_window_available.store(window > unacked_packets.size ? window - unacked_packets.size : 0);
             if (unacked_packets.packets.is_empty()) {
                 m_retransmit_attempts = 0;
-                dequeue_for_retransmit();
+                if (!m_fin_is_pending)
+                    dequeue_for_retransmit();
             }
 
             dbgln_if(TCP_SOCKET_DEBUG, "TCPSocket: receive_tcp_packet acknowledged {} packets", removed);
@@ -430,7 +447,7 @@ bool TCPSocket::should_delay_next_ack() const
     size_t const mss = 1500;
 
     // RFC 1122 says we should send an ACK for every two full-sized segments.
-    if (m_ack_number >= m_last_ack_number_sent + 2 * mss)
+    if (m_ack_number - m_last_ack_number_sent >= 2 * mss)
         return false;
 
     // RFC 1122 says we should not delay ACKs for more than 500 milliseconds.
@@ -677,14 +694,27 @@ void TCPSocket::shut_down_for_writing()
 {
     if (state() == State::Established) {
         dbgln_if(TCP_SOCKET_DEBUG, " Sending FIN from Established and moving into FinWait1");
-        (void)send_tcp_packet(TCPFlags::FIN | TCPFlags::ACK);
+        send_fin();
         set_state(State::FinWait1);
     } else if (state() == State::CloseWait) {
-        (void)send_tcp_packet(TCPFlags::FIN | TCPFlags::ACK);
+        send_fin();
         set_state(State::LastAck);
     } else {
         dbgln(" Shutting down TCPSocket for writing but not moving to FinWait1 since state is {}", to_string(state()));
     }
+}
+
+void TCPSocket::send_fin()
+{
+    m_fin_is_pending = send_tcp_packet(TCPFlags::FIN | TCPFlags::ACK).is_error();
+    // We can't report this error to anyone, and the connection would stay open forever. So retransmit_packets() tries again.
+    if (m_fin_is_pending)
+        enqueue_for_retransmit();
+}
+
+bool TCPSocket::is_fin_acknowledged_by(TCPPacket const& packet) const
+{
+    return !m_fin_is_pending && packet.has_ack() && packet.ack_number() == m_sequence_number;
 }
 
 ErrorOr<void> TCPSocket::close()
@@ -794,6 +824,9 @@ void TCPSocket::retransmit_packets()
             m_bytes_out += packet_buffer.size();
         }
     });
+
+    if (m_fin_is_pending)
+        send_fin();
 }
 
 bool TCPSocket::can_write(OpenFileDescription const& file_description, u64 size) const

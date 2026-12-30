@@ -155,6 +155,8 @@ public:
 
     bool should_delay_next_ack() const;
 
+    bool is_fin_acknowledged_by(TCPPacket const&) const;
+
     static MutexProtected<HashMap<IPv4SocketTuple, TCPSocket*>>& sockets_by_tuple();
     static RefPtr<TCPSocket> from_tuple(IPv4SocketTuple const& tuple);
 
@@ -201,6 +203,11 @@ private:
 
     void do_state_closed();
 
+    void send_fin();
+
+    // Sequence numbers wrap around, so they can only be compared to others nearby.
+    static constexpr bool is_sequence_number_before(u32 a, u32 b) { return static_cast<i32>(a - b) < 0; }
+
     void enqueue_for_retransmit();
     void dequeue_for_retransmit();
 
@@ -239,6 +246,9 @@ private:
     };
 
     MutexProtected<UnackedPackets> m_unacked_packets;
+
+    // We are in a state that comes after sending a FIN, but couldn't send it yet.
+    bool m_fin_is_pending { false };
 
     u32 m_duplicate_acks { 0 };
 
