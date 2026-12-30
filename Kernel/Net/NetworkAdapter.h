@@ -145,7 +145,10 @@ private:
         size_t size { 0 };
     };
     SpinlockProtected<PacketQueue, LockRank::None> m_packet_queue {};
-    SpinlockProtected<PacketList, LockRank::None> m_unused_packets {};
+
+    // Keep some buffers around, since allocating them for every packet would be slow.
+    static constexpr size_t max_unused_packets = 128;
+    SpinlockProtected<PacketQueue, LockRank::None> m_unused_packets {};
     FixedStringBuffer<IFNAMSIZ> m_name;
     u32 m_packets_in { 0 };
     u32 m_bytes_in { 0 };

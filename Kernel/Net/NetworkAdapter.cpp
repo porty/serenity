@@ -152,16 +152,15 @@ Optional<size_t> NetworkAdapter::dequeue_packet(u8* buffer, size_t buffer_size, 
 
 RefPtr<PacketWithTimestamp> NetworkAdapter::acquire_packet_buffer(size_t size)
 {
-    auto packet = m_unused_packets.with([size](auto& unused_packets) -> RefPtr<PacketWithTimestamp> {
-        if (unused_packets.is_empty())
-            return nullptr;
-
-        auto unused_packet = unused_packets.take_first();
-
-        if (unused_packet->buffer->capacity() >= size)
-            return unused_packet;
-
-        unused_packets.append(*unused_packet);
+    auto packet = m_unused_packets.with([size](auto& unused) -> RefPtr<PacketWithTimestamp> {
+        for (auto& unused_packet : unused.packets) {
+            if (unused_packet.buffer->capacity() < size)
+                continue;
+            RefPtr<PacketWithTimestamp> packet = unused_packet;
+            unused.packets.remove(unused_packet);
+            unused.size--;
+            return packet;
+        }
         return nullptr;
     });
 
@@ -183,8 +182,15 @@ RefPtr<PacketWithTimestamp> NetworkAdapter::acquire_packet_buffer(size_t size)
 
 void NetworkAdapter::release_packet_buffer(PacketWithTimestamp& packet)
 {
-    m_unused_packets.with([&packet](auto& unused_packets) {
-        unused_packets.append(packet);
+    // Replace the oldest buffer if there are enough of them. This gets rid of buffers that are too small for the current traffic.
+    // NOTE: This can't be called by interrupt handlers, since they must not free memory.
+    auto no_longer_needed = m_unused_packets.with([&packet](auto& unused) -> RefPtr<PacketWithTimestamp> {
+        unused.packets.append(packet);
+        if (unused.size < max_unused_packets) {
+            unused.size++;
+            return nullptr;
+        }
+        return unused.packets.take_first();
     });
 }
 
