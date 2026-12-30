@@ -532,28 +532,20 @@ void send_delayed_tcp_ack(TCPSocket& socket)
         return;
     }
 
-    delayed_ack_sockets->set(move(socket));
+    if (delayed_ack_sockets->try_set(socket).is_error())
+        (void)socket.send_ack();
 }
 
 void flush_delayed_tcp_acks()
 {
-    Vector<NonnullRefPtr<TCPSocket>, 32> remaining_sockets;
-    for (auto& socket : *delayed_ack_sockets) {
+    // NOTE: This doesn't allocate memory, since there may not be any left.
+    delayed_ack_sockets->remove_all_matching([](auto const& socket) {
         MutexLocker locker(socket->mutex());
-        if (socket->should_delay_next_ack()) {
-            MUST(remaining_sockets.try_append(*socket));
-            continue;
-        }
+        if (socket->should_delay_next_ack())
+            return false;
         [[maybe_unused]] auto result = socket->send_ack();
-    }
-
-    if (remaining_sockets.size() != delayed_ack_sockets->size()) {
-        delayed_ack_sockets->clear();
-        if (remaining_sockets.size() > 0)
-            dbgln("flush_delayed_tcp_acks: {} sockets remaining", remaining_sockets.size());
-        for (auto&& socket : remaining_sockets)
-            delayed_ack_sockets->set(move(socket));
-    }
+        return true;
+    });
 }
 
 void send_tcp_rst(IPv4Packet const& ipv4_packet, TCPPacket const& tcp_packet, RefPtr<NetworkAdapter> adapter)

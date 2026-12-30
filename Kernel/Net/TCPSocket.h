@@ -260,6 +260,7 @@ private:
     size_t m_last_window_sent { 0 };
 
     static constexpr Duration maximum_segment_lifetime = Duration::from_seconds(120);
+    static constexpr size_t maximum_time_wait_sockets = 16384;
 
     // FIXME: Make this configurable (sysctl)
     static constexpr u32 maximum_retransmits = 5;

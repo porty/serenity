@@ -5,6 +5,7 @@
  */
 
 #include <AK/GenericShorthands.h>
+#include <AK/QuickSort.h>
 #include <AK/Singleton.h>
 #include <AK/SipHash.h>
 #include <AK/Time.h>
@@ -67,6 +68,11 @@ void TCPSocket::set_state(State new_state)
     auto was_disconnected = protocol_is_disconnected();
     auto previous_role = m_role;
 
+    // NOTE: The network task closes the socket after that, see close_expired_sockets(). A timer can't do that, since closing and
+    //       destroying a socket can block. This needs to be set first, since that function looks at the state without locking us.
+    if (new_state == State::TimeWait)
+        m_time_wait_deadline = TimeManagement::the().monotonic_time() + maximum_segment_lifetime;
+
     m_state = new_state;
 
     if (new_state == State::Established && m_direction == Direction::Outgoing) {
@@ -80,10 +86,6 @@ void TCPSocket::set_state(State new_state)
         // with, so there's no point in keeping the receive buffer around.
         if (is_shut_down_for_reading())
             drop_receive_buffer();
-
-        // NOTE: The network task closes the socket after that, see close_expired_sockets(). A timer can't do that, since closing and
-        //       destroying a socket can block.
-        m_time_wait_deadline = TimeManagement::the().monotonic_time() + maximum_segment_lifetime;
     }
 
     if (new_state == State::Closed)
@@ -134,18 +136,27 @@ void TCPSocket::close_expired_sockets()
     auto now = TimeManagement::the().monotonic_time();
 
     // We must keep the sockets alive until after we've unlocked the hash table, as closing them removes them from it.
-    Vector<NonnullRefPtr<TCPSocket>, 16> expired_sockets;
+    Vector<NonnullRefPtr<TCPSocket>, 16> sockets;
     closing_sockets().with_shared([&](auto const& table) {
         for (auto const& it : table) {
-            if (it.value->state() != State::TimeWait || now < it.value->m_time_wait_deadline)
+            if (it.value->state() != State::TimeWait)
                 continue;
             // If we run out of memory we take care of the remaining ones next time.
-            if (expired_sockets.try_append(*it.value).is_error())
+            if (sockets.try_append(*it.value).is_error())
                 break;
         }
     });
 
-    for (auto& socket : expired_sockets) {
+    // Lots of short connections would use up the memory of the kernel otherwise. Only keep the newest ones if there are too many.
+    if (sockets.size() > maximum_time_wait_sockets) {
+        quick_sort(sockets, [](auto const& a, auto const& b) { return a->m_time_wait_deadline < b->m_time_wait_deadline; });
+        auto last_deadline = sockets[sockets.size() - maximum_time_wait_sockets - 1]->m_time_wait_deadline;
+        now = max(now, last_deadline);
+    }
+
+    for (auto& socket : sockets) {
+        if (now < socket->m_time_wait_deadline)
+            continue;
         MutexLocker locker(socket->mutex());
         if (socket->state() == State::TimeWait)
             socket->set_state(State::Closed);
@@ -199,9 +210,13 @@ ErrorOr<NonnullRefPtr<TCPSocket>> TCPSocket::try_create_client(IPv4Address const
         client->set_direction(Direction::Incoming);
         client->set_originator(*this);
 
-        m_pending_release_for_accept.set(tuple, client);
+        TRY(table.try_set(tuple, client));
         client->m_registered_socket_tuple = tuple;
-        table.set(tuple, client);
+        if (auto result = m_pending_release_for_accept.try_set(tuple, client); result.is_error()) {
+            // release_to_originator() must not look for it there.
+            client->m_originator.clear();
+            return result.release_error();
+        }
 
         return { move(client) };
     });
@@ -572,11 +587,16 @@ ErrorOr<void> TCPSocket::protocol_bind()
                 IPv4SocketTuple proposed_tuple(local_address(), port, peer_address(), peer_port());
 
                 // Don't use the port that we want to connect to. If that is on this machine, we would connect to ourselves.
-                auto it = table.find(proposed_tuple);
-                if (it == table.end() && port != peer_port()) {
+                // Also leave the ports of listening sockets alone.
+                bool is_available = port != peer_port()
+                    && !table.contains(proposed_tuple)
+                    && !table.contains({ local_address(), port, IPv4Address(), 0 })
+                    && !table.contains({ IPv4Address(), port, IPv4Address(), 0 });
+                if (is_available) {
+                    if (table.try_set(proposed_tuple, this).is_error())
+                        return set_so_error(ENOMEM);
                     set_local_port(port);
                     m_registered_socket_tuple = proposed_tuple;
-                    table.set(proposed_tuple, this);
                     dbgln_if(TCP_SOCKET_DEBUG, "...allocated port {}, tuple {}", port, proposed_tuple.to_string());
                     return {};
                 }
@@ -590,17 +610,15 @@ ErrorOr<void> TCPSocket::protocol_bind()
         });
     } else {
         // Verify that the user-supplied port is not already used by someone else.
-        bool ok = sockets_by_tuple().with_exclusive([&](auto& table) -> bool {
-            if (table.contains(tuple()))
-                return false;
+        return sockets_by_tuple().with_exclusive([&](auto& table) -> ErrorOr<void> {
             auto socket_tuple = tuple();
+            if (table.contains(socket_tuple))
+                return set_so_error(EADDRINUSE);
+            if (table.try_set(socket_tuple, this).is_error())
+                return set_so_error(ENOMEM);
             m_registered_socket_tuple = socket_tuple;
-            table.set(socket_tuple, this);
-            return true;
+            return {};
         });
-        if (!ok)
-            return set_so_error(EADDRINUSE);
-        return {};
     }
 }
 
@@ -645,11 +663,13 @@ ErrorOr<void> TCPSocket::protocol_connect(OpenFileDescription& description)
         // socket tuple. We replace the entry in the table to ensure it is also properly removed on
         // socket deletion, to prevent a dangling reference.
         TRY(sockets_by_tuple().with_exclusive([this](auto& table) -> ErrorOr<void> {
-            auto removed = table.remove(*m_registered_socket_tuple);
-            VERIFY(removed);
+            // NOTE: The old entry has to stay if this fails, since the application can try again.
             if (table.contains(tuple()))
                 return set_so_error(EADDRINUSE);
-            table.set(tuple(), this);
+            if (table.try_set(tuple(), this).is_error())
+                return set_so_error(ENOMEM);
+            auto removed = table.remove(*m_registered_socket_tuple);
+            VERIFY(removed);
             return {};
         }));
         m_registered_socket_tuple = tuple();
@@ -740,10 +760,14 @@ ErrorOr<void> TCPSocket::close()
         return {};
     }
     auto result = IPv4Socket::close();
-    if (state() != State::Closed && state() != State::Listen)
-        closing_sockets().with_exclusive([&](auto& table) {
-            table.set(tuple(), *this);
+    if (state() != State::Closed && state() != State::Listen) {
+        auto was_added = closing_sockets().with_exclusive([&](auto& table) {
+            return !table.try_set(tuple(), *this).is_error();
         });
+        // We can't wait for the peer or old packets if there is no memory for that.
+        if (!was_added)
+            set_state(State::Closed);
+    }
     return result;
 }
 

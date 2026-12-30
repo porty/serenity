@@ -612,6 +612,31 @@ TEST_CASE(connect_to_itself)
     close(fd);
 }
 
+TEST_CASE(connect_again_after_address_in_use)
+{
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    socklen_t size = sizeof(address);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_EQ(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    EXPECT_EQ(listen(listener, 2), 0);
+    EXPECT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size), 0);
+
+    sockaddr_in local { .sin_family = AF_INET, .sin_port = htons(1400), .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    int first = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_EQ(bind(first, reinterpret_cast<sockaddr*>(&local), sizeof(local)), 0);
+    EXPECT_EQ(connect(first, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+
+    int second = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_EQ(bind(second, reinterpret_cast<sockaddr*>(&local), sizeof(local)), 0);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(connect(second, reinterpret_cast<sockaddr*>(&address), sizeof(address)), -1);
+        EXPECT_EQ(errno, EADDRINUSE);
+    }
+    close(second);
+    close(first);
+    close(listener);
+}
+
 TEST_CASE(many_open_sockets)
 {
     // A process can't have more than 1024 file descriptors.
