@@ -135,7 +135,7 @@ ErrorOr<void> V3D::initialize()
 {
     m_device_node = TRY(DeviceNode::create(*this));
 
-    m_illegal_vaddr_target_page = TRY(MM.allocate_physical_page(Memory::MemoryManager::ShouldZeroFill::Yes, nullptr, Memory::MemoryType::NonCacheable));
+    m_illegal_vaddr_target_page = TRY(MM.allocate_physical_page(Memory::MemoryManager::ShouldZeroFill::Yes, Memory::MemoryType::NonCacheable));
 
     // Ensure zeroing of the illegal vaddr target page is visible before giving it to the GPU.
     store_memory_fence();
