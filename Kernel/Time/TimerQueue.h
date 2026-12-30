@@ -43,9 +43,19 @@ private:
     Duration m_expires;
     Duration m_remaining {};
     Function<void()> m_callback;
-    Atomic<bool> m_cancelled { false };
-    Atomic<bool> m_callback_finished { false };
-    Atomic<bool> m_in_use { false };
+
+    enum class State {
+        Idle,
+        Queued,
+        // Waiting for the deferred call that runs the callback.
+        Fired,
+        Running,
+    };
+
+    // Both are protected by the lock of the timer queue.
+    State m_state { State::Idle };
+    // Allows a deferred call to notice that the timer has been cancelled and reused in the meantime.
+    u64 m_generation { 0 };
 
     bool operator<(Timer const& rhs) const
     {
@@ -59,17 +69,6 @@ private:
     {
         return m_id == rhs.m_id;
     }
-
-    void clear_cancelled() { return m_cancelled.store(false, AK::memory_order_release); }
-    bool set_cancelled() { return m_cancelled.exchange(true, AK::memory_order_acq_rel); }
-
-    bool is_in_use() { return m_in_use.load(AK::memory_order_acquire); }
-    void set_in_use() { m_in_use.store(true, AK::memory_order_release); }
-    void clear_in_use() { return m_in_use.store(false, AK::memory_order_release); }
-
-    bool is_callback_finished() const { return m_callback_finished.load(AK::memory_order_acquire); }
-    void clear_callback_finished() { m_callback_finished.store(false, AK::memory_order_release); }
-    void set_callback_finished() { m_callback_finished.store(true, AK::memory_order_release); }
 
     Duration now(bool) const;
 

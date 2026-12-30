@@ -127,17 +127,19 @@ void NetworkTask_main(void*)
 
         size_t pending_packets = 0;
 
-        MUST(packet_wait_queue.wait_until(wait_state, [&pending_packets, &timer](WaitState& state) {
+        MUST(packet_wait_queue.wait_until(wait_state, [&pending_packets](WaitState& state) {
             if (state.pending_packets > 0 || state.timeout_expired) {
                 pending_packets = state.pending_packets;
                 state.pending_packets = 0;
                 state.timeout_expired = false;
-                TimerQueue::the().cancel_timer(*timer);
                 return true;
             }
 
             return false;
         }));
+
+        // This waits for the callback if it's running on another processor. It takes locks that are held inside of wait_until().
+        TimerQueue::the().cancel_timer(*timer);
 
         while (pending_packets > 0) {
             size_t packet_size = 0;
