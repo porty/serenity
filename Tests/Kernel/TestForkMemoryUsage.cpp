@@ -79,15 +79,27 @@ TEST_CASE(page_tables_of_inaccessible_memory)
         return true;
     };
 
-    // Ignore memory that is only allocated once, like caches.
-    fork_and_wait(expect_accessible_after_mprotect);
+    // Exiting and executing another program release the address space in different ways.
+    auto fork_repeatedly = [&] {
+        for (size_t i = 0; i < 10; ++i) {
+            fork_and_wait(expect_accessible_after_mprotect);
+            fork_and_wait([&] {
+                if (expect_accessible_after_mprotect())
+                    execl("/bin/true", "true", nullptr);
+                return false;
+            });
+        }
+    };
+
+    // Ignore memory that is only allocated once. The kernel heap grows by 2 MiB at a time, for example.
+    fork_repeatedly();
     auto pages_before = memory_statistic("physical_allocated"sv);
-    for (size_t i = 0; i < 10; ++i)
-        fork_and_wait(expect_accessible_after_mprotect);
+    fork_repeatedly();
+    // One set of page tables needs 512 pages for each of the two mappings. Allow for a process that isn't completely gone yet.
+    EXPECT(memory_statistic("physical_allocated"sv) < pages_before + 2048);
+
     munmap(inaccessible, size);
     munmap(no_longer_accessible, size);
-    // One set of page tables needs 512 pages for each of the two mappings.
-    EXPECT(memory_statistic("physical_allocated"sv) < pages_before + 256);
 }
 
 TEST_CASE(many_regions_with_the_same_vmobject)
