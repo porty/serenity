@@ -131,7 +131,7 @@ NEVER_INLINE void syscall_handler(TrapFrame* trap)
     // So signal handlers have to wait for the end of this syscall.
     current_thread->set_defer_signal_handlers(function == SC_sigprocmask);
 
-#if ARCH(X86_64)
+#if ARCH(X86_64) || ARCH(AARCH64)
     // The syscall entry point leaves interrupts disabled, so there can't be a context switch before we get here.
     VERIFY_INTERRUPTS_DISABLED();
     Processor::enable_interrupts();

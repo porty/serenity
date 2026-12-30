@@ -92,7 +92,9 @@ extern "C" void exception_common(Kernel::TrapFrame* trap_frame)
 
     // Only enable interrupts if they were enabled when the exception happened
     // (spsr_el1.I specifiers an interrupt mask, so it's 0 if interrupts were enabled).
-    if (spsr_el1.I == 0)
+    // NOTE: syscall_handler() enables interrupts itself once it knows which syscall it is.
+    auto is_syscall = Aarch64::exception_class_is_svc_instruction_execution(esr_el1.EC);
+    if (spsr_el1.I == 0 && !is_syscall)
         Processor::enable_interrupts();
 
     if (Aarch64::exception_class_is_data_abort(esr_el1.EC) || Aarch64::exception_class_is_instruction_abort(esr_el1.EC)) {
@@ -103,7 +105,7 @@ extern "C" void exception_common(Kernel::TrapFrame* trap_frame)
             auto page_fault = page_fault_or_error.release_value();
             page_fault.handle(*trap_frame->regs);
         }
-    } else if (Aarch64::exception_class_is_svc_instruction_execution(esr_el1.EC)) {
+    } else if (is_syscall) {
         syscall_handler(trap_frame);
     } else if (Aarch64::exception_class_is_breakpoint_instruction(esr_el1.EC) || Aarch64::exception_class_is_software_step(esr_el1.EC)) {
         if (trap_frame->regs->previous_mode() == ExecutionMode::User) {
