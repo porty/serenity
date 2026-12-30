@@ -238,11 +238,7 @@ ErrorOr<FlatPtr> Process::sys$mprotect(Userspace<void*> addr, size_t size, int p
                 return 0;
             if (whole_region->vmobject().is_inode())
                 TRY(validate_inode_mmap_prot(prot, whole_region->mmapped_from_readable(), whole_region->mmapped_from_writable(), whole_region->is_shared()));
-            whole_region->set_readable(prot & PROT_READ);
-            whole_region->set_writable(prot & PROT_WRITE);
-            whole_region->set_executable(prot & PROT_EXEC);
-
-            whole_region->remap();
+            TRY(whole_region->change_access(Memory::prot_to_region_access_flags(prot)));
             return 0;
         }
 
@@ -308,11 +304,7 @@ ErrorOr<FlatPtr> Process::sys$mprotect(Userspace<void*> addr, size_t size, int p
                 auto const intersection_to_mprotect = range_to_mprotect.intersect(old_region->range());
                 // If the region is completely covered by range, simply update the access flags
                 if (intersection_to_mprotect == old_region->range()) {
-                    old_region->set_readable(prot & PROT_READ);
-                    old_region->set_writable(prot & PROT_WRITE);
-                    old_region->set_executable(prot & PROT_EXEC);
-
-                    old_region->remap();
+                    TRY(old_region->change_access(Memory::prot_to_region_access_flags(prot)));
                     continue;
                 }
                 // Remove the old region from our regions tree, since were going to add another region

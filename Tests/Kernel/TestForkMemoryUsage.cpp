@@ -6,6 +6,7 @@
 
 #include <AK/JsonObject.h>
 #include <AK/JsonParser.h>
+#include <AK/Vector.h>
 #include <LibCore/File.h>
 #include <LibTest/TestCase.h>
 #include <errno.h>
@@ -79,9 +80,21 @@ TEST_CASE(page_tables_of_inaccessible_memory)
         return true;
     };
 
+    // The mapping of the child needs page tables at first, and still has them when the address space is released.
+    auto make_inaccessible = [&] {
+        auto* memory = allocate(size, PROT_READ | PROT_WRITE);
+        return mprotect(memory, size, PROT_NONE) == 0;
+    };
+
     // Exiting and executing another program release the address space in different ways.
     auto fork_repeatedly = [&] {
         for (size_t i = 0; i < 10; ++i) {
+            fork_and_wait(make_inaccessible);
+            fork_and_wait([&] {
+                if (make_inaccessible())
+                    execl("/bin/true", "true", nullptr);
+                return false;
+            });
             fork_and_wait(expect_accessible_after_mprotect);
             fork_and_wait([&] {
                 if (expect_accessible_after_mprotect())
@@ -100,6 +113,65 @@ TEST_CASE(page_tables_of_inaccessible_memory)
 
     munmap(inaccessible, size);
     munmap(no_longer_accessible, size);
+}
+
+TEST_CASE(not_enough_memory_for_page_tables)
+{
+    fork_and_wait([] {
+        constexpr size_t size = 4 * GiB;
+        auto* memory = allocate(size, PROT_NONE);
+
+        // Take almost all of the memory, including what the kernel uses for caches. These mappings include the promise that there is
+        // memory for them. But leave some of it for everyone else. The page tables need 8 MiB.
+        auto* spare = mmap(nullptr, 1 * MiB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (spare == MAP_FAILED)
+            return false;
+        Vector<Bytes> ballast;
+        for (size_t chunk = 1 * GiB; chunk >= 256 * KiB;) {
+            auto* address = mmap(nullptr, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (address == MAP_FAILED)
+                chunk /= 2;
+            else
+                ballast.append({ static_cast<u8*>(address), chunk });
+        }
+        munmap(spare, 1 * MiB);
+
+        bool did_fail = mprotect(memory, size, PROT_READ | PROT_WRITE) == -1 && errno == ENOMEM;
+        for (auto bytes : ballast)
+            munmap(bytes.data(), bytes.size());
+        if (!did_fail) {
+            warnln("mprotect() worked without enough memory");
+            return false;
+        }
+
+        // The failure must not have any other effect.
+        if (mprotect(memory, size, PROT_READ | PROT_WRITE) != 0)
+            return false;
+        memory[0] = 1;
+        memory[size - 1] = 2;
+        return memory[0] == 1 && memory[size / 2] == 0 && memory[size - 1] == 2;
+    });
+}
+
+TEST_CASE(split_shared_mapping)
+{
+    // The regions refer to different parts of the same VMObject. Writing to a page for the first time updates all of them.
+    constexpr size_t size = 4 * PAGE_SIZE;
+    auto* memory = static_cast<u8*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+    VERIFY(memory != MAP_FAILED);
+    EXPECT_EQ(mprotect(memory + PAGE_SIZE, PAGE_SIZE, PROT_READ), 0);
+
+    fork_and_wait([&] {
+        memory[0] = 1;
+        memory[2 * PAGE_SIZE] = 2;
+        memory[3 * PAGE_SIZE] = 3;
+        return true;
+    });
+    EXPECT_EQ(memory[0], 1);
+    EXPECT_EQ(memory[PAGE_SIZE], 0);
+    EXPECT_EQ(memory[2 * PAGE_SIZE], 2);
+    EXPECT_EQ(memory[3 * PAGE_SIZE], 3);
+    munmap(memory, size);
 }
 
 TEST_CASE(many_regions_with_the_same_vmobject)

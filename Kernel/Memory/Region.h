@@ -210,6 +210,9 @@ public:
             m_has_been_executable.set();
     }
 
+    // Changes the read, write and execute permissions and applies them to the page tables. The region stays as it is on failure.
+    ErrorOr<void> change_access(Access);
+
     void unsafe_clear_access() { m_access = Region::None; }
 
     void set_page_directory(PageDirectory&);

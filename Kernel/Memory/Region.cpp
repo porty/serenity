@@ -283,6 +283,13 @@ bool Region::map_individual_page_impl(size_t page_index, PhysicalAddress paddr, 
         PANIC("About to map mmap'ed page at a kernel address");
     }
 
+    if (!readable && !writable && !is_readable() && !is_writable()) {
+        // Nothing in this region is accessible, so there is no need to allocate page tables for it.
+        if (auto* pte = MM.pte(*m_page_directory, page_vaddr))
+            pte->clear();
+        return true;
+    }
+
     auto* pte = MM.ensure_pte(*m_page_directory, page_vaddr);
     if (!pte)
         return false;
@@ -327,8 +334,9 @@ bool Region::remap_vmobject_page(size_t page_index, NonnullRefPtr<PhysicalRAMPag
         return true;
 
     // NOTE: `page_index` is a VMObject page index, so first we convert it to a Region page index.
+    // The region doesn't have to include all of the VMObject, for example after changing the protection of a part of it.
     if (!translate_vmobject_page(page_index))
-        return false;
+        return true;
 
     bool success = map_individual_page_impl(page_index, physical_page, should_lock_vmobject, is_readable(), is_writable());
     MemoryManager::flush_tlb(m_page_directory, vaddr_from_page_index(page_index));
@@ -400,19 +408,25 @@ ErrorOr<void> Region::map_impl(PageDirectory& page_directory, ShouldLockVMObject
     }
 
     set_page_directory(page_directory);
+    constexpr size_t page_table_coverage = 512 * PAGE_SIZE;
+    bool out_of_memory = false;
     size_t page_index = 0;
     while (page_index < page_count()) {
-        if (!map_individual_page_impl(page_index, should_lock_vmobject, readable, writeable))
-            break;
-        ++page_index;
+        if (map_individual_page_impl(page_index, should_lock_vmobject, readable, writeable)) {
+            ++page_index;
+            continue;
+        }
+        // We couldn't allocate a page table. Still map everything else, so that the callers which can't undo what they did leave the
+        // region in a state that handle_fault() can deal with.
+        out_of_memory = true;
+        auto next_page_table = vaddr_from_page_index(page_index).get() / page_table_coverage * page_table_coverage + page_table_coverage;
+        page_index = (next_page_table - vaddr().get()) / PAGE_SIZE;
     }
-    if (page_index > 0) {
-        if (should_flush_tlb == ShouldFlushTLB::Yes)
-            MemoryManager::flush_tlb(m_page_directory, vaddr(), page_index);
-        if (page_index == page_count())
-            return {};
-    }
-    return ENOMEM;
+    if (should_flush_tlb == ShouldFlushTLB::Yes)
+        MemoryManager::flush_tlb(m_page_directory, vaddr(), page_count());
+    if (out_of_memory)
+        return ENOMEM;
+    return {};
 }
 
 ErrorOr<void> Region::map(PageDirectory& page_directory, ShouldFlushTLB should_flush_tlb)
@@ -498,13 +512,41 @@ void Region::remap_impl(ShouldLockVMObject should_lock_vmobject)
     if (!m_page_directory)
         return;
 
-    ErrorOr<void> result;
-    if (m_vmobject->is_mmio())
-        result = map(*page_directory, static_cast<MMIOVMObject const&>(*m_vmobject).base_address());
-    else
-        result = map_impl(*page_directory, should_lock_vmobject, ShouldFlushTLB::Yes, is_readable(), is_writable());
-    if (result.is_error())
-        TODO();
+    if (m_vmobject->is_mmio()) {
+        if (map(*page_directory, static_cast<MMIOVMObject const&>(*m_vmobject).base_address()).is_error())
+            TODO();
+        return;
+    }
+
+    if (map_impl(*page_directory, should_lock_vmobject, ShouldFlushTLB::Yes, is_readable(), is_writable()).is_error()) {
+        // There are no page tables for some of the pages. handle_fault() tries to allocate them again when they are accessed.
+        dbgln("MM: Not enough memory to remap all of the region at {}", vaddr());
+    }
+}
+
+ErrorOr<void> Region::change_access(Access access)
+{
+    // The page tables may not exist yet if the region wasn't accessible. Allocate them before changing anything, since we wouldn't
+    // be able to go back otherwise.
+    // NOTE: They can't go away again before we use them, since that takes unmapping something in the same address space.
+    if (m_page_directory && has_flag(access, Access::ReadWrite)) {
+        MM.prepare_for_allocating_page_tables(page_count() / 512 + 2);
+
+        SpinlockLocker page_lock(m_page_directory->get_lock());
+        for (size_t page_index = 0; page_index < page_count(); ++page_index) {
+            auto page_vaddr = vaddr_from_page_index(page_index);
+            if (page_index != 0 && (page_vaddr.get() / PAGE_SIZE) % 512 != 0)
+                continue;
+            if (!MM.ensure_pte(*m_page_directory, page_vaddr))
+                return ENOMEM;
+        }
+    }
+
+    set_readable(has_flag(access, Access::Read));
+    set_writable(has_flag(access, Access::Write));
+    set_executable(has_flag(access, Access::Execute));
+    remap();
+    return {};
 }
 
 void Region::remap_with_locked_vmobject()
@@ -603,6 +645,16 @@ PageFaultResponse Region::handle_fault(PageFault const& fault)
 
         SpinlockLocker locker(m_page_directory->get_lock());
         auto* page_table_entry = MM.pte(*m_page_directory, fault.vaddr());
+
+        if (page_table_entry == nullptr) {
+            // There was not enough memory for this page table when the region was mapped, so try again.
+            if (auto page = physical_page_locked(page_index_in_region)) {
+                if (remap_vmobject_page(translate_to_vmobject_page(page_index_in_region), page.release_nonnull(), ShouldLockVMObject::No))
+                    return PageFaultResponse::Continue;
+                dmesgln("MM: Unable to allocate a page table to handle a page fault");
+                return PageFaultResponse::OutOfMemory;
+            }
+        }
 
         auto error = [&fault, page_table_entry](StringView message) {
             dbgln("BUG! Unhandled page fault at {}: {}", fault.vaddr(), message);
