@@ -31,7 +31,7 @@ bool RandomDevice::can_read(OpenFileDescription const&, u64) const
 
 ErrorOr<size_t> RandomDevice::read(OpenFileDescription&, u64, UserOrKernelBuffer& buffer, size_t size)
 {
-    return buffer.write_buffered<256>(size, [&](Bytes bytes) {
+    return buffer.write_buffered<1024>(size, [&](Bytes bytes) {
         get_good_random_bytes(bytes);
         return bytes.size();
     });

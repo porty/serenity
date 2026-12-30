@@ -16,6 +16,7 @@
 #    include <Kernel/Arch/riscv64/Entropy.h>
 #endif
 #include <Kernel/Devices/Generic/RandomDevice.h>
+#include <Kernel/Firmware/DeviceTree/DeviceTree.h>
 #include <Kernel/Sections.h>
 #include <Kernel/Security/Random.h>
 #include <Kernel/Time/TimeManagement.h>
@@ -30,8 +31,28 @@ KernelRng& KernelRng::the()
     return *s_the;
 }
 
+// Bootloaders and virtual machines can pass some randomness to us. Many ARM CPUs can't generate any themselves.
+// https://github.com/devicetree-org/dt-schema/blob/main/dtschema/schemas/chosen.yaml
+static ReadonlyBytes seed_from_device_tree()
+{
+    if (!DeviceTree::is_present())
+        return {};
+    auto chosen = DeviceTree::get().get_child("chosen"sv);
+    if (!chosen.has_value())
+        return {};
+    auto seed = chosen->get_property("rng-seed"sv);
+    if (!seed.has_value())
+        return {};
+    return seed->raw_data;
+}
+
 UNMAP_AFTER_INIT KernelRng::KernelRng()
 {
+    if (auto seed = seed_from_device_tree(); !seed.is_empty()) {
+        dmesgln("KernelRng: Using {} bytes from the device tree as an additional entropy source", seed.size());
+        add_seed(seed);
+    }
+
 #if ARCH(X86_64)
     if (Processor::current().has_feature(CPUFeature::RDSEED)) {
         dmesgln("KernelRng: Using RDSEED as entropy source");

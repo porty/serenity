@@ -7,58 +7,64 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/Assertions.h>
-#include <AK/ByteBuffer.h>
+#include <AK/Memory.h>
+#include <AK/ScopeGuard.h>
+#include <AK/Span.h>
 #include <AK/Types.h>
 #include <Kernel/Arch/Processor.h>
 #include <Kernel/Library/StdLib.h>
 #include <Kernel/Locking/Mutex.h>
 #include <Kernel/Tasks/DeprecatedWaitQueue.h>
-#include <LibCrypto/Cipher/AES.h>
-#include <LibCrypto/Cipher/Cipher.h>
+#include <LibCrypto/Cipher/ChaCha20.h>
 #include <LibCrypto/Hash/SHA2.h>
 
 namespace Kernel {
 
-template<typename CipherT, typename HashT, int KeySize>
+// This is Fortuna with ChaCha20 as the generator, since that is a lot faster than AES without special instructions, and doesn't have
+// lookup tables that leak information through the cache.
+template<typename HashT>
 class FortunaPRNG {
 public:
     constexpr static size_t pool_count = 32;
     constexpr static size_t reseed_threshold = 16;
+    constexpr static size_t key_size = 32;
 
-    using CipherType = CipherT;
-    using BlockType = typename CipherT::BlockType;
+    using CipherType = Crypto::Cipher::ChaCha20;
     using HashType = HashT;
     using DigestType = typename HashT::DigestType;
-
-    // FIXME: Do something other than VERIFY()'ing in case of OOM.
-    FortunaPRNG()
-        : m_counter(ByteBuffer::create_zeroed(BlockType::block_size()).release_value_but_fixme_should_propagate_errors())
-    {
-    }
+    static_assert(HashT::digest_size() == key_size);
 
     bool get_random_bytes(Bytes buffer)
     {
-        SpinlockLocker lock(m_lock);
-        if (!is_ready())
-            return false;
-        if (m_p0_len >= reseed_threshold) {
-            this->reseed();
+        // The generator never uses a key twice, so it doesn't need a nonce. For every request, the first block of the key stream
+        // provides the next key, so that nobody can find out about previous results from the current state.
+        struct {
+            Array<u8, key_size> next_key;
+            Array<u8, key_size> output;
+        } block;
+        static_assert(sizeof(block) == 64);
+        ScopeGuard erase_block = [&] { secure_zero(&block, sizeof(block)); };
+
+        {
+            SpinlockLocker lock(m_lock);
+            if (!is_ready())
+                return false;
+            if (m_p0_len >= reseed_threshold)
+                reseed();
+            VERIFY(is_seeded());
+
+            generate(m_key, { &block, sizeof(block) });
+            m_key = block.next_key;
         }
 
-        VERIFY(is_seeded());
-
-        // FIXME: More than 2^20 bytes cannot be generated without refreshing the key.
-        VERIFY(buffer.size() < (1 << 20));
-
-        typename CipherType::CTRMode cipher(m_key.clone().release_value_but_fixme_should_propagate_errors(), KeySize, Crypto::Cipher::Intent::Encryption);
-
-        auto counter_span = m_counter.bytes();
-        cipher.key_stream(buffer, counter_span, &counter_span);
-
-        // Extract a new key from the prng stream.
-        Bytes key_span = m_key.bytes();
-        cipher.key_stream(key_span, counter_span, &counter_span);
+        // The rest of that block is ours alone. It's either enough already, or becomes the key for the actual output.
+        // This way nobody has to wait for us if there is a lot to do.
+        if (buffer.size() <= block.output.size())
+            block.output.span().trim(buffer.size()).copy_to(buffer);
+        else
+            generate(block.output, buffer);
         return true;
     }
 
@@ -71,6 +77,9 @@ public:
         }
         m_pools[pool].update(reinterpret_cast<u8 const*>(&event_data), sizeof(T));
     }
+
+    // For data that is known to be random already. The first reseed uses all of the pools.
+    void add_seed(ReadonlyBytes seed) { m_pools[0].update(seed); }
 
     [[nodiscard]] bool is_seeded() const
     {
@@ -86,10 +95,20 @@ public:
     Spinlock<LockRank::None>& get_lock() { return m_lock; }
 
 private:
+    static void generate(ReadonlyBytes key, Bytes output)
+    {
+        // The block counter has 32 bits.
+        VERIFY(output.size() / 64 < NumericLimits<u32>::max());
+        static constexpr Array<u8, 12> nonce {};
+        CipherType cipher(key, nonce);
+        cipher.key_stream(output);
+        secure_zero(&cipher, sizeof(cipher));
+    }
+
     void reseed()
     {
         HashType new_key;
-        new_key.update(m_key);
+        new_key.update(m_key.span());
         for (size_t i = 0; i < pool_count; ++i) {
             if (m_reseed_number % (1u << i) == 0) {
                 DigestType digest = m_pools[i].digest();
@@ -97,31 +116,21 @@ private:
             }
         }
         DigestType digest = new_key.digest();
-        if (m_key.size() == digest.data_length()) {
-            // Avoid reallocating, just overwrite the key.
-            m_key.overwrite(0, digest.immutable_data(), digest.data_length());
-        } else {
-            auto buffer_result = ByteBuffer::copy(digest.immutable_data(), digest.data_length());
-            // If there's no memory left to copy this into, bail out.
-            if (buffer_result.is_error())
-                return;
-
-            m_key = buffer_result.release_value();
-        }
+        digest.bytes().copy_to(m_key);
+        secure_zero(&digest, sizeof(digest));
 
         m_reseed_number++;
         m_p0_len = 0;
     }
 
-    ByteBuffer m_counter;
     size_t m_reseed_number { 0 };
     size_t m_p0_len { 0 };
-    ByteBuffer m_key;
+    Array<u8, key_size> m_key {};
     HashType m_pools[pool_count];
     Spinlock<LockRank::None> m_lock {};
 };
 
-class KernelRng : public FortunaPRNG<Crypto::Cipher::AESCipher, Crypto::Hash::SHA256, 256> {
+class KernelRng : public FortunaPRNG<Crypto::Hash::SHA256> {
 
 public:
     KernelRng();

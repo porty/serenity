@@ -45,6 +45,7 @@ set(LIBTEST_BASED_SOURCES
     TestFileSystemDirentTypes.cpp
     TestForkMemoryUsage.cpp
     TestInvalidUIDSet.cpp
+    TestRandom.cpp
     TestSFNUtilities.cpp
     TestSharedInodeVMObject.cpp
     TestPageFaultRace.cpp

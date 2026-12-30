@@ -683,7 +683,7 @@ set(VT_SOURCES
 )
 
 set(CRYPTO_SOURCES
-    ../Userland/Libraries/LibCrypto/Cipher/AES.cpp
+    ../Userland/Libraries/LibCrypto/Cipher/ChaCha20.cpp
     ../Userland/Libraries/LibCrypto/Hash/SHA2.cpp
 )
 
