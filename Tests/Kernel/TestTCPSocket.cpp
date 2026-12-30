@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -278,4 +279,87 @@ TEST_CASE(close_after_shutdown_with_unread_data_releases_peer)
     EXPECT(errno != EAGAIN);
     close(server);
     close(listener);
+}
+
+static u64 dropped_loopback_packets()
+{
+    auto file = MUST(Core::File::open("/sys/kernel/net/adapters"sv, Core::File::OpenMode::Read));
+    auto json = MUST(JsonValue::from_string(MUST(file->read_until_eof())));
+    u64 dropped = 0;
+    json.as_array().for_each([&](auto& value) {
+        if (value.as_object().get_byte_string("class_name"sv) == "LoopbackAdapter"sv)
+            dropped = value.as_object().get_u64("packets_dropped"sv).value();
+    });
+    return dropped;
+}
+
+static void send_burst_and_expect_end_of_stream(bool client_closes_first)
+{
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = 0, .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    VERIFY(listen(listener, 1) == 0);
+    socklen_t size = sizeof(address);
+    VERIFY(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    VERIFY(connect(client, reinterpret_cast<sockaddr*>(&address), size) == 0);
+    int server = accept(listener, nullptr, nullptr);
+    VERIFY(server >= 0);
+
+    char buffer[4096];
+    if (client_closes_first) {
+        VERIFY(shutdown(client, SHUT_WR) == 0);
+        EXPECT_EQ(read(server, buffer, sizeof(buffer)), 0);
+    }
+
+    // The loopback adapter drops packets while more than 1024 of them are waiting for the network task.
+    // Start with a new time slice, so that the network task is less likely to run before the FIN is sent.
+    constexpr size_t packet_count = 1100;
+    sched_yield();
+    for (size_t i = 0; i < packet_count; ++i)
+        VERIFY(write(server, "x", 1) == 1);
+    VERIFY(close(server) == 0);
+
+    size_t received = 0;
+    for (;;) {
+        // The first retransmission can take more than a second.
+        pollfd pfd { client, POLLIN, 0 };
+        int rc = poll(&pfd, 1, 10'000);
+        EXPECT_EQ(rc, 1);
+        if (rc != 1)
+            break;
+        auto nread = read(client, buffer, sizeof(buffer));
+        EXPECT(nread >= 0);
+        if (nread <= 0)
+            break;
+        received += nread;
+    }
+    EXPECT_EQ(received, packet_count);
+    close(client);
+    close(listener);
+}
+
+static void expect_end_of_stream_after_packet_loss(bool client_closes_first)
+{
+    auto dropped_before = dropped_loopback_packets();
+    size_t bursts_with_packet_loss = 0;
+    for (size_t i = 0; i < 50 && bursts_with_packet_loss < 3; ++i) {
+        send_burst_and_expect_end_of_stream(client_closes_first);
+        auto dropped = dropped_loopback_packets();
+        if (dropped != dropped_before)
+            ++bursts_with_packet_loss;
+        dropped_before = dropped;
+    }
+    if (bursts_with_packet_loss == 0)
+        warnln("No packets were dropped, so this didn't test anything");
+}
+
+TEST_CASE(end_of_stream_after_packet_loss)
+{
+    expect_end_of_stream_after_packet_loss(false);
+}
+
+TEST_CASE(end_of_stream_after_packet_loss_with_other_direction_closed)
+{
+    expect_end_of_stream_after_packet_loss(true);
 }

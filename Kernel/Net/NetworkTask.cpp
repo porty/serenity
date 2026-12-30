@@ -802,17 +802,15 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
             (void)socket->send_ack(true);
         return;
     case TCPSocket::State::LastAck:
-        switch (tcp_packet.flags()) {
-        case TCPFlags::ACK:
-            socket->set_ack_number(tcp_packet.sequence_number() + payload_size);
-            socket->set_state(TCPSocket::State::Closed);
-            return;
-        default:
-            dbgln("handle_tcp: unexpected flags in LastAck state ({:x})", tcp_packet.flags());
-            (void)socket->send_tcp_packet(TCPFlags::RST);
+        // Only the ACK of our FIN closes the connection. Before that the peer can still acknowledge data.
+        if (tcp_packet.has_rst() || (tcp_packet.has_ack() && tcp_packet.ack_number() == socket->sequence_number())) {
             socket->set_state(TCPSocket::State::Closed);
             return;
         }
+        // The peer didn't get our last ACK, or this is an old packet.
+        if (tcp_packet.has_syn() || tcp_packet.has_fin() || payload_size > 0)
+            (void)socket->send_ack(true);
+        return;
     case TCPSocket::State::FinWait1:
     case TCPSocket::State::FinWait2:
         if (tcp_packet.has_rst()) {
@@ -843,17 +841,18 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
             (void)socket->send_ack(true);
         return;
     case TCPSocket::State::Closing:
-        switch (tcp_packet.flags()) {
-        case TCPFlags::ACK:
-            socket->set_ack_number(tcp_packet.sequence_number() + payload_size);
-            socket->set_state(TCPSocket::State::TimeWait);
-            return;
-        default:
-            dbgln("handle_tcp: unexpected flags in Closing state ({:x})", tcp_packet.flags());
-            (void)socket->send_tcp_packet(TCPFlags::RST);
+        if (tcp_packet.has_rst()) {
             socket->set_state(TCPSocket::State::Closed);
             return;
         }
+        if (tcp_packet.has_ack() && tcp_packet.ack_number() == socket->sequence_number()) {
+            socket->set_state(TCPSocket::State::TimeWait);
+            return;
+        }
+        // The peer didn't get our last ACK, or this is an old packet.
+        if (tcp_packet.has_syn() || tcp_packet.has_fin() || payload_size > 0)
+            (void)socket->send_ack(true);
+        return;
     case TCPSocket::State::Established:
         if (tcp_packet.has_rst()) {
             socket->set_state(TCPSocket::State::Closed);

@@ -351,7 +351,7 @@ ErrorOr<void> TCPSocket::send_tcp_packet(u16 flags, UserOrKernelBuffer const* pa
 
     tcp_packet.set_checksum(compute_tcp_checksum(local_address(), peer_address(), tcp_packet, payload_size));
 
-    bool expect_ack { tcp_packet.has_syn() || payload_size > 0 };
+    bool expect_ack { tcp_packet.has_syn() || tcp_packet.has_fin() || payload_size > 0 };
     if (expect_ack) {
         bool append_failed { false };
         m_unacked_packets.with_exclusive([&](auto& unacked_packets) {
