@@ -111,6 +111,7 @@ void ChaCha20::generate_block()
     for (u32 i = 0; i < 16; i++) {
         m_block[i] = AK::convert_between_host_and_little_endian(block[i]);
     }
+    secure_zero(block, sizeof(block));
 }
 
 void ChaCha20::increment_block_counter()

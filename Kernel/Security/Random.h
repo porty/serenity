@@ -113,11 +113,14 @@ private:
             if (m_reseed_number % (1u << i) == 0) {
                 DigestType digest = m_pools[i].digest();
                 new_key.update(digest.immutable_data(), digest.data_length());
+                secure_zero(&digest, sizeof(digest));
             }
         }
         DigestType digest = new_key.digest();
         digest.bytes().copy_to(m_key);
         secure_zero(&digest, sizeof(digest));
+        // This still has the previous key in its buffer.
+        secure_zero(&new_key, sizeof(new_key));
 
         m_reseed_number++;
         m_p0_len = 0;
