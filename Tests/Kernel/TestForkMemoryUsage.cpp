@@ -47,3 +47,45 @@ TEST_CASE(not_enough_memory_to_fork)
     EXPECT_EQ(errno, ENOMEM);
     munmap(memory, size);
 }
+
+static void fork_and_wait(auto const& check_in_child)
+{
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(check_in_child() ? 0 : 1);
+    EXPECT(pid > 0);
+    int status = 0;
+    EXPECT_EQ(waitpid(pid, &status, 0), pid);
+    EXPECT(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST_CASE(page_tables_of_inaccessible_memory)
+{
+    constexpr size_t size = 1 * GiB;
+    auto* inaccessible = allocate(size, PROT_NONE);
+    // This leaves behind empty page tables.
+    auto* no_longer_accessible = allocate(size, PROT_READ | PROT_WRITE);
+    EXPECT_EQ(mprotect(no_longer_accessible, size, PROT_NONE), 0);
+
+    auto expect_accessible_after_mprotect = [&] {
+        for (auto* memory : { inaccessible, no_longer_accessible }) {
+            if (mprotect(memory + PAGE_SIZE, PAGE_SIZE, PROT_READ | PROT_WRITE) != 0)
+                return false;
+            memory[PAGE_SIZE] = 1;
+            if (memory[PAGE_SIZE] != 1)
+                return false;
+        }
+        return true;
+    };
+
+    // Ignore memory that is only allocated once, like caches.
+    fork_and_wait(expect_accessible_after_mprotect);
+    auto pages_before = memory_statistic("physical_allocated"sv);
+    for (size_t i = 0; i < 10; ++i)
+        fork_and_wait(expect_accessible_after_mprotect);
+    munmap(inaccessible, size);
+    munmap(no_longer_accessible, size);
+    // One set of page tables needs 512 pages for each of the two mappings.
+    EXPECT(memory_statistic("physical_allocated"sv) < pages_before + 256);
+}

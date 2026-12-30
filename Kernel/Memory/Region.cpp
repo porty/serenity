@@ -81,12 +81,9 @@ Region::~Region()
 
     if (m_page_directory) {
         SpinlockLocker pd_locker(m_page_directory->get_lock());
-        if (!is_readable() && !is_writable() && !is_executable()) {
-            // If the region is "PROT_NONE", we didn't map it in the first place.
-        } else {
-            unmap_with_locks_held(ShouldFlushTLB::Yes, pd_locker);
-            VERIFY(!m_page_directory);
-        }
+        // NOTE: Even if the region isn't accessible (PROT_NONE), it may have page tables from when it was.
+        unmap_with_locks_held(ShouldFlushTLB::Yes, pd_locker);
+        VERIFY(!m_page_directory);
     }
 
     if (is_kernel())
@@ -417,6 +414,13 @@ ErrorOr<void> Region::map(PageDirectory& page_directory, ShouldFlushTLB should_f
     // Flushing the data cache requires this region to be in the current address space,
     // or in the always mapped kernel address space.
     VERIFY(&page_directory == Memory::PageDirectory::find_current() || &page_directory == &MM.kernel_page_directory());
+
+    if (!m_page_directory && !is_readable() && !is_writable()) {
+        // There is nothing to map, so don't allocate any page tables. We do still need to attach the region to the page directory though.
+        SpinlockLocker page_lock(page_directory.get_lock());
+        set_page_directory(page_directory);
+        return {};
+    }
 
     MM.prepare_for_allocating_page_tables(page_count() / 512 + 2);
 
