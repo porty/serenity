@@ -571,8 +571,9 @@ ErrorOr<void> TCPSocket::protocol_bind()
             while (true) {
                 IPv4SocketTuple proposed_tuple(local_address(), port, peer_address(), peer_port());
 
+                // Don't use the port that we want to connect to. If that is on this machine, we would connect to ourselves.
                 auto it = table.find(proposed_tuple);
-                if (it == table.end()) {
+                if (it == table.end() && port != peer_port()) {
                     set_local_port(port);
                     m_registered_socket_tuple = proposed_tuple;
                     table.set(proposed_tuple, this);

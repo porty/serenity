@@ -789,9 +789,16 @@ void handle_tcp(IPv4Packet const& ipv4_packet, UnixDateTime const& packet_timest
             dbgln("handle_tcp: ignoring SYN for partially established connection");
             return;
         default:
+            // FIXME: Support simultaneous connections. They get here with SYN | ACK.
             dbgln("handle_tcp: unexpected flags in SynReceived state ({:x})", tcp_packet.flags());
-            (void)socket->send_tcp_packet(TCPFlags::RST);
+            if (!tcp_packet.has_rst())
+                (void)socket->send_tcp_packet(TCPFlags::RST);
             socket->set_state(TCPSocket::State::Closed);
+            if (socket->direction() == TCPSocket::Direction::Outgoing) {
+                // Someone may be waiting for the connection.
+                socket->set_error(TCPSocket::Error::UnexpectedFlagsDuringConnect);
+                socket->set_setup_state(Socket::SetupState::Completed);
+            }
             return;
         }
     case TCPSocket::State::CloseWait:

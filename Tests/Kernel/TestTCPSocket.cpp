@@ -595,6 +595,23 @@ TEST_CASE(lost_window_update)
     close(raw);
 }
 
+TEST_CASE(connect_to_itself)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = { htonl(INADDR_LOOPBACK) }, .sin_zero = {} };
+    EXPECT_EQ(bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+
+    // This may fail, but it must not wait forever.
+    struct sigaction action {};
+    action.sa_handler = [](int) {};
+    sigaction(SIGALRM, &action, nullptr);
+    alarm(10);
+    int result = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    EXPECT(result == 0 || errno == ECONNREFUSED);
+    alarm(0);
+    close(fd);
+}
+
 TEST_CASE(many_open_sockets)
 {
     // A process can't have more than 1024 file descriptors.
