@@ -88,9 +88,10 @@ void TimerQueue::add_timer_locked(NonnullRefPtr<Timer> timer)
 {
     Duration timer_expiration = timer->m_expires;
 
-    timer->clear_cancelled();
-    timer->clear_callback_finished();
-    timer->set_in_use();
+    VERIFY(timer->m_state == Timer::State::Idle);
+    timer->m_state = Timer::State::Queued;
+    ++timer->m_generation;
+    timer->m_remaining = {};
 
     auto& queue = queue_for_timer(*timer);
     if (queue.list.is_empty()) {
@@ -117,43 +118,33 @@ void TimerQueue::add_timer_locked(NonnullRefPtr<Timer> timer)
 
 bool TimerQueue::cancel_timer(Timer& timer, bool* was_in_use)
 {
-    bool in_use = timer.is_in_use();
+    SpinlockLocker lock(g_timerqueue_lock);
+
     if (was_in_use)
-        *was_in_use = in_use;
+        *was_in_use = timer.m_state != Timer::State::Idle;
 
-    // If the timer isn't in use, the cancellation is a no-op.
-    if (!in_use) {
-        VERIFY(!timer.m_list_node.is_in_list());
+    switch (timer.m_state) {
+    case Timer::State::Idle:
         return false;
-    }
-
-    bool did_already_run = timer.set_cancelled();
-    auto& timer_queue = queue_for_timer(timer);
-    if (!did_already_run) {
-        timer.clear_in_use();
-
-        SpinlockLocker lock(g_timerqueue_lock);
-        if (timer_queue.list.contains(timer)) {
-            // The timer has not fired, remove it
-            VERIFY(timer.ref_count() > 1);
-            remove_timer_locked(timer_queue, timer);
-            return true;
-        }
-
-        // The timer was queued to execute but hasn't had a chance
-        // to run. In this case, it should still be in m_timers_executing
-        // and we don't need to spin. It still holds a reference
-        // that will be dropped when it does get a chance to run,
-        // but since we called set_cancelled it will only drop its reference
-        VERIFY(m_timers_executing.contains(timer));
-        m_timers_executing.remove(timer);
+    case Timer::State::Queued:
+        remove_timer_locked(queue_for_timer(timer), timer);
         return true;
+    case Timer::State::Fired:
+        // The deferred call hasn't started yet, so we can't wait for it as it may be queued on this processor.
+        // It will notice that the timer was cancelled and only drop its reference.
+        m_timers_executing.remove(timer);
+        timer.m_state = Timer::State::Idle;
+        return true;
+    case Timer::State::Running:
+        break;
     }
 
-    // At this point the deferred call is queued and is being executed
-    // on another processor. We need to wait until it's complete!
-    while (!timer.is_callback_finished())
+    // The callback is being executed on another processor. We need to wait until it's complete!
+    while (timer.m_state == Timer::State::Running) {
+        lock.unlock();
         Processor::wait_check();
+        lock.lock();
+    }
 
     return false;
 }
@@ -168,6 +159,7 @@ void TimerQueue::remove_timer_locked(Queue& queue, Timer& timer)
 
     if (was_next_timer)
         update_next_timer_due(queue);
+    timer.m_state = Timer::State::Idle;
     // Whenever we remove a timer that was still queued (but hasn't been
     // fired) we added a reference to it. So, when removing it from the
     // queue we need to drop that reference.
@@ -187,23 +179,30 @@ void TimerQueue::fire()
             queue.list.remove(*timer);
 
             m_timers_executing.append(*timer);
+            timer->m_state = Timer::State::Fired;
+            auto generation = timer->m_generation;
 
             update_next_timer_due(queue);
 
             lock.unlock();
 
             // Defer executing the timer outside of the irq handler
-            Processor::deferred_call_queue([this, timer]() {
-                // Check if we were cancelled in between being triggered
-                // by the timer irq handler and now. If so, just drop
-                // our reference and don't execute the callback.
-                if (!timer->set_cancelled()) {
-                    timer->m_callback();
+            Processor::deferred_call_queue([this, timer, generation]() {
+                {
                     SpinlockLocker lock(g_timerqueue_lock);
-                    m_timers_executing.remove(*timer);
+                    // Check if we were cancelled in between being triggered
+                    // by the timer irq handler and now. If so, just drop
+                    // our reference and don't execute the callback.
+                    if (timer->m_state == Timer::State::Fired && timer->m_generation == generation) {
+                        timer->m_state = Timer::State::Running;
+                        lock.unlock();
+                        timer->m_callback();
+                        lock.lock();
+                        m_timers_executing.remove(*timer);
+                        // The timer can be reused as soon as we release the lock.
+                        timer->m_state = Timer::State::Idle;
+                    }
                 }
-                timer->clear_in_use();
-                timer->set_callback_finished();
                 // Drop the reference we added when queueing the timer
                 timer->unref();
             });
