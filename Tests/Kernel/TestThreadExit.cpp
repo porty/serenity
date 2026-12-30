@@ -93,7 +93,12 @@ TEST_CASE(crash_in_multiple_threads)
         int status = 0;
         EXPECT_EQ(waitpid(pid, &status, 0), pid);
         EXPECT(WIFSIGNALED(status));
+#if ARCH(AARCH64)
+        // __builtin_trap() is a breakpoint instruction on this architecture.
+        EXPECT_EQ(WTERMSIG(status), SIGTRAP);
+#else
         EXPECT_EQ(WTERMSIG(status), SIGILL);
+#endif
     }
 }
 
