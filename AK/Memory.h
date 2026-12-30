@@ -48,8 +48,9 @@ inline void secure_zero(void* ptr, size_t size)
     __builtin_memset(ptr, 0, size);
     // The memory barrier is here to avoid the compiler optimizing
     // away the memset when we rely on it for wiping secrets.
-    asm volatile("" ::
-            : "memory");
+    // It needs to know the pointer, since it wouldn't affect local variables that nobody else knows the address of otherwise.
+    asm volatile("" ::"r"(ptr)
+                 : "memory");
 }
 
 // Naive implementation of a constant time buffer comparison function.
