@@ -38,7 +38,7 @@ ErrorOr<FlatPtr> Process::sys$open(Userspace<Syscall::SC_open_params const*> use
     // the execution of the syscall.
     // If profiling is disabled at the beginning, we don't want to call TimeManagement::the().monotonic_time()
     // because of the overhead it would introduce for every syscall.
-    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed();
+    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed() && current_perf_events_buffer() != nullptr;
     if (profiling_enabled_at_entry) {
         start_timestamp = TimeManagement::the().monotonic_time(TimePrecision::Precise);
     }
@@ -87,7 +87,7 @@ ErrorOr<FlatPtr> Process::sys$close(int fd)
 {
     Optional<MonotonicTime> start_timestamp = {};
 
-    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed();
+    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed() && current_perf_events_buffer() != nullptr;
     if (profiling_enabled_at_entry) {
         start_timestamp = TimeManagement::the().monotonic_time(TimePrecision::Precise);
     }
@@ -134,7 +134,7 @@ ErrorOr<FlatPtr> Process::sys$preadv(int fd, Userspace<const struct iovec*> iov,
 {
     Optional<MonotonicTime> start_timestamp = {};
 
-    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed();
+    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed() && current_perf_events_buffer() != nullptr;
     if (profiling_enabled_at_entry) {
         start_timestamp = TimeManagement::the().monotonic_time(TimePrecision::Precise);
     }
@@ -183,7 +183,7 @@ ErrorOr<FlatPtr> Process::sys$read(int fd, Userspace<u8*> buffer, size_t size)
 {
     Optional<MonotonicTime> start_timestamp = {};
 
-    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed();
+    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed() && current_perf_events_buffer() != nullptr;
     if (profiling_enabled_at_entry) {
         start_timestamp = TimeManagement::the().monotonic_time(TimePrecision::Precise);
     }
@@ -228,7 +228,7 @@ ErrorOr<FlatPtr> Process::sys$pread(int fd, Userspace<u8*> buffer, size_t size, 
 {
     Optional<MonotonicTime> start_timestamp = {};
 
-    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed();
+    bool const profiling_enabled_at_entry = !Thread::current()->is_profiling_suppressed() && current_perf_events_buffer() != nullptr;
     if (profiling_enabled_at_entry) {
         start_timestamp = TimeManagement::the().monotonic_time(TimePrecision::Precise);
     }
