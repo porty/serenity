@@ -975,6 +975,10 @@ bool Processor::smp_process_pending_messages()
     VERIFY_INTERRUPTS_DISABLED();
     VERIFY(this == &Processor::current());
 
+    // Exchanging the queue is slow, and there is usually nothing in it. The sender of a message interrupts us if we don't see it yet.
+    if (m_message_queue.load(AK::MemoryOrder::memory_order_relaxed) == nullptr && !m_halt_requested.load(AK::MemoryOrder::memory_order_relaxed))
+        return false;
+
     bool did_process = false;
     enter_critical();
 
