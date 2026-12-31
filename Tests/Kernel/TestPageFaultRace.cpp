@@ -10,6 +10,7 @@
 #include <LibThreading/Thread.h>
 
 #include <fcntl.h>
+#include <sched.h>
 #include <serenity.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -597,13 +598,20 @@ TEST_CASE(first_write_is_visible_to_other_threads)
     Atomic<size_t> pages_read { 0 };
     Atomic<size_t> pages_written { 0 };
     Atomic<size_t> wrong_reads { 0 };
+    // Only yield if this takes long, so that this is fast with one processor. Switching threads can flush the old mappings we are looking for.
+    auto wait_for_page = [](Atomic<size_t>& page_count, size_t page_index) {
+        for (size_t spins = 0; page_count.load(AK::memory_order_acquire) <= page_index; spins++) {
+            if (spins > 100'000)
+                sched_yield();
+        }
+    };
     auto reader = Threading::Thread::construct([&] {
         for (size_t i = 0; i < PAGES; i++) {
             auto& value = mem[i * PAGE_SIZE / sizeof(u32)];
             if (value != 0)
                 wrong_reads++;
             pages_read.store(i + 1, AK::memory_order_release);
-            while (pages_written.load(AK::memory_order_acquire) <= i) { }
+            wait_for_page(pages_written, i);
             if (value != 1)
                 wrong_reads++;
         }
@@ -611,7 +619,7 @@ TEST_CASE(first_write_is_visible_to_other_threads)
     });
     reader->start();
     for (size_t i = 0; i < PAGES; i++) {
-        while (pages_read.load(AK::memory_order_acquire) <= i) { }
+        wait_for_page(pages_read, i);
         mem[i * PAGE_SIZE / sizeof(u32)] = 1;
         pages_written.store(i + 1, AK::memory_order_release);
     }
