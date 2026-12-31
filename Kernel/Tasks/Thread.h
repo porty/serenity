@@ -849,6 +849,9 @@ public:
             SpinlockLocker scheduler_lock(g_scheduler_lock);
             set_state(State::Stopped);
         }
+        // Nobody else can stop us while we are running, so there is no need for a lock to find out that we aren't.
+        if (!is_stopped())
+            return;
         // If we're stopped, we need to yield to someone else.
         SpinlockLocker lock(m_lock);
         while (is_stopped()) {
