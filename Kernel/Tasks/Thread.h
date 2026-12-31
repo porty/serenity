@@ -848,7 +848,9 @@ public:
         // tick or until entering the next system call/exiting the current one.
         if (!is_stopped() && should_be_stopped()) {
             SpinlockLocker scheduler_lock(g_scheduler_lock);
-            set_state(State::Stopped);
+            // Someone may have continued the process while we waited for the lock.
+            if (should_be_stopped())
+                set_state(State::Stopped);
         }
         // Nobody else can stop us while we are running, so there is no need for a lock to find out that we aren't.
         if (!is_stopped())
