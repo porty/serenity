@@ -381,6 +381,9 @@ struct KmallocGlobalData {
             pte->set_present(true);
         }
 
+        // NOTE: No TLB can have old entries for these pages, but AArch64 and RISC-V need a barrier before new page table entries can be used.
+        Processor::flush_tlb_local(new_subheap_base, new_subheap_size / PAGE_SIZE);
+
         add_subheap(new_subheap_base.as_ptr(), new_subheap_size);
         return true;
     }
