@@ -675,7 +675,8 @@ u32 Thread::pending_signals_for_state() const
 {
     VERIFY(g_scheduler_lock.is_locked_by_current_processor());
     constexpr u32 stopped_signal_mask = (1 << (SIGCONT - 1)) | (1 << (SIGKILL - 1)) | (1 << (SIGTRAP - 1));
-    return m_state != State::Stopped ? m_pending_signals : m_pending_signals & stopped_signal_mask;
+    u32 pending_signals = m_pending_signals;
+    return m_state != State::Stopped ? pending_signals : pending_signals & stopped_signal_mask;
 }
 
 void Thread::send_signal(u8 signal, Process* sender)
