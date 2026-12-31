@@ -54,11 +54,11 @@ public:
 
     [[nodiscard]] bool is_exclusively_locked_by_current_thread() const
     {
-        SpinlockLocker lock(m_lock);
-        VERIFY(m_mode != Mode::Shared); // This method should only be used on exclusively-held locks
-        if (m_mode == Mode::Unlocked)
+        // Nobody else can make us the holder or take that away from us while we are running. So this doesn't need m_lock.
+        if (AK::atomic_load(&m_holder, AK::memory_order_relaxed) != bit_cast<uintptr_t>(Thread::current()))
             return false;
-        return m_holder == bit_cast<uintptr_t>(Thread::current());
+        VERIFY(m_mode == Mode::Exclusive); // This method should only be used on exclusively-held locks
+        return true;
     }
 
     [[nodiscard]] StringView name() const { return m_name; }
