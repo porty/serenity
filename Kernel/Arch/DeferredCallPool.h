@@ -14,12 +14,18 @@ namespace Kernel {
 class DeferredCallPool {
 public:
     void init();
-    void execute_pending();
+    ALWAYS_INLINE void execute_pending()
+    {
+        if (m_pending_deferred_calls)
+            execute_pending_impl();
+    }
     DeferredCallEntry* get_free();
     void return_to_pool(DeferredCallEntry*);
     void queue_entry(DeferredCallEntry*);
 
 private:
+    void execute_pending_impl();
+
     DeferredCallEntry* m_pending_deferred_calls; // in reverse order
     DeferredCallEntry* m_free_deferred_call_pool_entry;
     DeferredCallEntry m_deferred_call_pool[5];

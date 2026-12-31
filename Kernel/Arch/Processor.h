@@ -122,7 +122,8 @@ public:
 
     ALWAYS_INLINE static u32 in_critical();
     ALWAYS_INLINE static void enter_critical();
-    static void leave_critical();
+    ALWAYS_INLINE static void leave_critical();
+    static void leave_outermost_critical();
     void do_leave_critical();
     static u32 clear_critical();
     ALWAYS_INLINE static void restore_critical(u32 prev_critical);
@@ -131,8 +132,8 @@ public:
         VERIFY(!ProcessorBase::in_critical());
     }
 
-    static InterruptsState interrupts_state();
-    static void restore_interrupts_state(InterruptsState);
+    ALWAYS_INLINE static InterruptsState interrupts_state();
+    ALWAYS_INLINE static void restore_interrupts_state(InterruptsState);
     static bool are_interrupts_enabled();
     ALWAYS_INLINE static void enable_interrupts();
     ALWAYS_INLINE static void disable_interrupts();
@@ -219,6 +220,29 @@ static_assert(!IsPolymorphic<ProcessorBase>); // We don't want runtime polymorph
 #endif
 
 namespace Kernel {
+
+ALWAYS_INLINE InterruptsState ProcessorBase::interrupts_state()
+{
+    return ProcessorBase::are_interrupts_enabled() ? InterruptsState::Enabled : InterruptsState::Disabled;
+}
+
+ALWAYS_INLINE void ProcessorBase::restore_interrupts_state(InterruptsState interrupts_state)
+{
+    if (interrupts_state == InterruptsState::Enabled)
+        ProcessorBase::enable_interrupts();
+    else
+        ProcessorBase::disable_interrupts();
+}
+
+ALWAYS_INLINE void ProcessorBase::leave_critical()
+{
+    // Nothing can move us to another processor before we leave the outermost critical section, so this doesn't have to be atomic.
+    // Interrupts leave the counter as they found it.
+    if (auto critical = in_critical(); critical > 1)
+        restore_critical(critical - 1);
+    else
+        leave_outermost_critical();
+}
 
 struct ProcessorMessageEntry;
 struct ProcessorMessage {

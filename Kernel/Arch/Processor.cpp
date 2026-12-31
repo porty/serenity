@@ -68,25 +68,12 @@ void ProcessorBase::enter_trap(TrapFrame& trap, bool raise_irq)
     }
 }
 
-InterruptsState ProcessorBase::interrupts_state()
-{
-    return ProcessorBase::are_interrupts_enabled() ? InterruptsState::Enabled : InterruptsState::Disabled;
-}
-
-void ProcessorBase::restore_interrupts_state(InterruptsState interrupts_state)
-{
-    if (interrupts_state == InterruptsState::Enabled)
-        ProcessorBase::enable_interrupts();
-    else
-        ProcessorBase::disable_interrupts();
-}
-
 u64 ProcessorBase::time_spent_idle() const
 {
     return m_idle_thread->time_in_user() + m_idle_thread->time_in_kernel();
 }
 
-void ProcessorBase::leave_critical()
+void ProcessorBase::leave_outermost_critical()
 {
     InterruptDisabler disabler;
     current().do_leave_critical();

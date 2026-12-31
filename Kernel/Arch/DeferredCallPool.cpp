@@ -50,10 +50,8 @@ DeferredCallEntry* DeferredCallPool::get_free()
     return entry;
 }
 
-void DeferredCallPool::execute_pending()
+void DeferredCallPool::execute_pending_impl()
 {
-    if (!m_pending_deferred_calls)
-        return;
     auto* pending_list = m_pending_deferred_calls;
     m_pending_deferred_calls = nullptr;
 
