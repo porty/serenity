@@ -649,7 +649,7 @@ void Thread::check_dispatch_pending_signal()
 {
     // This runs at the end of every system call, so don't take the global scheduler lock without a reason.
     // A signal that arrives right after this check is no different from one that arrives right after we release the lock.
-    if (AK::atomic_load(&m_pending_signals, AK::memory_order_relaxed) == 0)
+    if (m_pending_signals == 0)
         return;
 
     auto result = DispatchSignalResult::Continue;

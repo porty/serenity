@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Array.h>
+#include <AK/Atomic.h>
 #include <AK/Concepts.h>
 #include <AK/EnumBits.h>
 #include <AK/Error.h>
@@ -1255,7 +1256,8 @@ private:
     u32 m_times_scheduled { 0 };
     u32 m_ticks_in_user { 0 };
     u32 m_ticks_in_kernel { 0 };
-    u32 m_pending_signals { 0 };
+    // Changes need the scheduler lock, but the thread itself also looks at this without it.
+    Atomic<u32, AK::MemoryOrder::memory_order_relaxed> m_pending_signals { 0 };
     u32 m_pending_process_signals { 0 }; // The subset of m_pending_signals that was sent to the whole process.
     u8 m_currently_handled_signal { 0 };
     u32 m_signal_mask { 0 };
