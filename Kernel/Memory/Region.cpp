@@ -272,6 +272,11 @@ static bool tlbs_may_need_flush(PageTableEntry const& old_entry, PageTableEntry 
 #endif
 }
 
+static bool is_unused_page(PhysicalRAMPage const& page)
+{
+    return page.is_shared_zero_page() || page.is_lazy_committed_page();
+}
+
 void Region::flush_stale_pages(StalePages const& stale_pages)
 {
     if (stale_pages.first < stale_pages.end)
@@ -281,6 +286,11 @@ void Region::flush_stale_pages(StalePages const& stale_pages)
 bool Region::map_individual_page_impl(size_t page_index, RefPtr<PhysicalRAMPage> page, ShouldLockVMObject should_lock_vmobject, bool readable, bool writeable, StalePages& stale_pages)
 {
     if (!page)
+        return map_individual_page_impl(page_index, {}, false, false, should_lock_vmobject, stale_pages);
+    // Don't map user pages that haven't been used yet, handle_fault() does that when they are read. Most of them are written to first,
+    // and replacing a page that isn't mapped doesn't take flushing the TLBs of all processors.
+    // NOTE: This still allocates the page table, so that we don't run out of memory for it later.
+    if (is_user() && is_unused_page(*page))
         return map_individual_page_impl(page_index, {}, false, false, should_lock_vmobject, stale_pages);
     if (is_executable() && vmobject().is_inode())
         flush_instruction_cache_if_needed(page_index, *page, should_lock_vmobject);
@@ -722,6 +732,19 @@ PageFaultResponse Region::handle_fault(PageFault const& fault)
 
         SpinlockLocker locker(m_page_directory->get_lock());
         auto* page_table_entry = MM.pte(*m_page_directory, fault.vaddr());
+
+        if (page_table_entry == nullptr || !page_table_entry->is_present()) {
+            // Pages that haven't been used yet are only mapped when they are read, see map_individual_page_impl().
+            if (auto page = physical_page_locked(page_index_in_region); page && is_user() && is_unused_page(*page)) {
+                StalePages stale_pages;
+                bool success = map_individual_page_impl(page_index_in_region, page->paddr(), is_readable(), false, ShouldLockVMObject::No, stale_pages);
+                flush_stale_pages(stale_pages);
+                if (success)
+                    return PageFaultResponse::Continue;
+                dmesgln("MM: Unable to allocate a page table to handle a page fault");
+                return PageFaultResponse::OutOfMemory;
+            }
+        }
 
         if (page_table_entry == nullptr) {
             // There was not enough memory for this page table when the region was mapped, so try again.
