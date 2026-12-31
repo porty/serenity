@@ -127,7 +127,7 @@ class Process final
 
     class ProtectedValues {
     public:
-        ProcessID pid { 0 };
+        ProcessID const pid { 0 };
         ProcessID ppid { 0 };
         NonnullRefPtr<Credentials> credentials;
         RefPtr<ProcessGroup> process_group {};
@@ -270,7 +270,8 @@ public:
 
     ProcessID pid() const
     {
-        return with_protected_data([](auto& protected_data) { return protected_data.pid; });
+        // This never changes, so there is no need for the lock.
+        return m_protected_values_do_not_access_directly.pid;
     }
     SessionID sid() const { return credentials()->sid(); }
     bool is_session_leader() const { return sid().value() == pid().value(); }
