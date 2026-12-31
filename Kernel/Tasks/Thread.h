@@ -1263,7 +1263,7 @@ private:
     u8 m_currently_handled_signal { 0 };
     u32 m_signal_mask { 0 };
     bool m_defer_signal_handlers { false };
-    bool m_signal_handler_was_set_up { false }; // Since the start of the current syscall. Only accessed by the thread itself.
+    bool m_signal_handler_was_set_up { false }; // Reset at the start of every syscall. Only accessed by the thread itself.
     Optional<Memory::VirtualRange> m_alternative_signal_stack;
     SignalBlockerSet m_signal_blocker_set;
     FlatPtr m_kernel_stack_base { 0 };

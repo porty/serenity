@@ -366,7 +366,7 @@ void xHCIController::execute_command(TransferRequestBlock& transfer_request_bloc
 {
     SpinlockLocker const locker(m_command_lock);
     enqueue_command(transfer_request_block);
-    m_command_completion_queue.wait_forever();
+    m_command_completion_queue.wait_uninterruptibly("xHCI command"sv);
     transfer_request_block = m_command_result_transfer_request_block;
 }
 
@@ -849,7 +849,7 @@ ErrorOr<size_t> xHCIController::submit_control_transfer(Transfer& transfer)
 
     SyncPendingTransfer pending_transfer;
     TRY(enqueue_transfer(slot, 0, Pipe::Direction::Bidirectional, { transfer_request_blocks, trb_index }, pending_transfer));
-    pending_transfer.wait_queue.wait_forever();
+    pending_transfer.wait_queue.wait_uninterruptibly("xHCI transfer"sv);
     VERIFY(!pending_transfer.endpoint_list_node.is_in_list());
 
     if (pending_transfer.completion_code == TransferRequestBlock::CompletionCode::Stall_Error) {
@@ -943,7 +943,7 @@ ErrorOr<size_t> xHCIController::submit_bulk_transfer(Transfer& transfer)
 
     SyncPendingTransfer pending_transfer;
     TRY(enqueue_transfer(transfer.pipe().device().controller_identifier(), transfer.pipe().endpoint_number(), transfer.pipe().direction(), transfer_request_blocks, pending_transfer));
-    pending_transfer.wait_queue.wait_forever();
+    pending_transfer.wait_queue.wait_uninterruptibly("xHCI transfer"sv);
     VERIFY(!pending_transfer.endpoint_list_node.is_in_list());
 
     if (pending_transfer.completion_code == TransferRequestBlock::CompletionCode::Stall_Error)

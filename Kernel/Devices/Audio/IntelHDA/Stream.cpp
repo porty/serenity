@@ -216,7 +216,7 @@ ErrorOr<size_t> OutputStream::write(UserOrKernelBuffer const& data, size_t lengt
 
             dbgln_if(INTEL_HDA_DEBUG, "IntelHDA: Waiting until buffer {} becomes writeable", buffer_index);
 
-            m_irq_queue.wait_forever("IntelHDA"sv);
+            m_irq_queue.wait_uninterruptibly("IntelHDA"sv);
         }
     };
 

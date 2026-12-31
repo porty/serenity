@@ -215,7 +215,7 @@ void Console::write_control_message(ControlMessage message)
     auto data = UserOrKernelBuffer::for_kernel_buffer((u8*)&message);
     while (!m_control_transmit_buffer->copy_data_in(data, 0, sizeof(message), start_of_chunk, length_of_chunk)) {
         ringbuffer_lock.unlock();
-        m_control_wait_queue.wait_forever();
+        m_control_wait_queue.wait_uninterruptibly("VirtIO console"sv);
         ringbuffer_lock.lock();
     }
 
