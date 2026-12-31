@@ -59,6 +59,8 @@ private:
 
 class PageTableEntry {
 public:
+    bool operator==(PageTableEntry const&) const = default;
+
     PhysicalPtr physical_page_base() const { return PhysicalAddress::physical_page_base(m_raw); }
     void set_physical_page_base(PhysicalPtr value)
     {

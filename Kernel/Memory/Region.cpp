@@ -259,21 +259,40 @@ void Region::flush_instruction_cache_if_needed(size_t page_index, PhysicalRAMPag
     MM.unquickmap_page();
 }
 
-bool Region::map_individual_page_impl(size_t page_index, RefPtr<PhysicalRAMPage> page, ShouldLockVMObject should_lock_vmobject, bool readable, bool writeable)
+static bool tlbs_may_need_flush(PageTableEntry const& old_entry, PageTableEntry const& new_entry)
+{
+#if ARCH(X86_64)
+    // x86 processors never cache entries that are not present, and notice changes to them without a flush.
+    return old_entry.is_present() && old_entry != new_entry;
+#else
+    // Other architectures can also need the flush, or the barriers in it, to notice new entries.
+    (void)old_entry;
+    (void)new_entry;
+    return true;
+#endif
+}
+
+void Region::flush_stale_pages(StalePages const& stale_pages)
+{
+    if (stale_pages.first < stale_pages.end)
+        MemoryManager::flush_tlb(m_page_directory, vaddr_from_page_index(stale_pages.first), stale_pages.end - stale_pages.first);
+}
+
+bool Region::map_individual_page_impl(size_t page_index, RefPtr<PhysicalRAMPage> page, ShouldLockVMObject should_lock_vmobject, bool readable, bool writeable, StalePages& stale_pages)
 {
     if (!page)
-        return map_individual_page_impl(page_index, {}, false, false, should_lock_vmobject);
+        return map_individual_page_impl(page_index, {}, false, false, should_lock_vmobject, stale_pages);
     if (is_executable() && vmobject().is_inode())
         flush_instruction_cache_if_needed(page_index, *page, should_lock_vmobject);
-    return map_individual_page_impl(page_index, page->paddr(), readable, writeable && !page->is_shared_zero_page() && !page->is_lazy_committed_page(), should_lock_vmobject);
+    return map_individual_page_impl(page_index, page->paddr(), readable, writeable && !page->is_shared_zero_page() && !page->is_lazy_committed_page(), should_lock_vmobject, stale_pages);
 }
 
-bool Region::map_individual_page_impl(size_t page_index, PhysicalAddress paddr)
+bool Region::map_individual_page_impl(size_t page_index, PhysicalAddress paddr, StalePages& stale_pages)
 {
-    return map_individual_page_impl(page_index, paddr, is_readable(), is_writable(), ShouldLockVMObject::Yes);
+    return map_individual_page_impl(page_index, paddr, is_readable(), is_writable(), ShouldLockVMObject::Yes, stale_pages);
 }
 
-bool Region::map_individual_page_impl(size_t page_index, PhysicalAddress paddr, bool readable, bool writable, ShouldLockVMObject should_lock_vmobject)
+bool Region::map_individual_page_impl(size_t page_index, PhysicalAddress paddr, bool readable, bool writable, ShouldLockVMObject should_lock_vmobject, StalePages& stale_pages)
 {
     VERIFY(m_page_directory->get_lock().is_locked_by_current_processor());
 
@@ -284,10 +303,16 @@ bool Region::map_individual_page_impl(size_t page_index, PhysicalAddress paddr, 
         PANIC("About to map mmap'ed page at a kernel address");
     }
 
+    auto update_entry = [&](PageTableEntry& entry, PageTableEntry const& new_entry) {
+        if (tlbs_may_need_flush(entry, new_entry))
+            stale_pages.add(page_index);
+        entry = new_entry;
+    };
+
     if (!readable && !writable && !is_readable() && !is_writable()) {
         // Nothing in this region is accessible, so there is no need to allocate page tables for it.
         if (auto* pte = MM.pte(*m_page_directory, page_vaddr))
-            pte->clear();
+            update_entry(*pte, {});
         return true;
     }
 
@@ -296,31 +321,34 @@ bool Region::map_individual_page_impl(size_t page_index, PhysicalAddress paddr, 
         return false;
 
     if (!readable && !writable) {
-        pte->clear();
+        update_entry(*pte, {});
         return true;
     }
 
     bool is_writable = writable && !(should_cow(page_index) || should_dirty_on_write(page_index, should_lock_vmobject));
 
-    pte->set_memory_type(m_memory_type);
-    pte->set_physical_page_base(paddr.get());
-    pte->set_present(true);
-    pte->set_writable(is_writable);
+    // Other processors can use the entry at any time, so don't let them see one that is only partly changed.
+    auto new_entry = *pte;
+    new_entry.set_memory_type(m_memory_type);
+    new_entry.set_physical_page_base(paddr.get());
+    new_entry.set_present(true);
+    new_entry.set_writable(is_writable);
     if (Processor::current().has_nx())
-        pte->set_execute_disabled(!is_executable());
-    pte->set_user_allowed(user_allowed);
+        new_entry.set_execute_disabled(!is_executable());
+    new_entry.set_user_allowed(user_allowed);
+    update_entry(*pte, new_entry);
 
     return true;
 }
 
-bool Region::map_individual_page_impl(size_t page_index, ShouldLockVMObject should_lock_vmobject, bool readable, bool writeable)
+bool Region::map_individual_page_impl(size_t page_index, ShouldLockVMObject should_lock_vmobject, bool readable, bool writeable, StalePages& stale_pages)
 {
     RefPtr<PhysicalRAMPage> page = nullptr;
     if (should_lock_vmobject == ShouldLockVMObject::Yes)
         page = physical_page(page_index);
     else
         page = physical_page_locked(page_index);
-    return map_individual_page_impl(page_index, page, should_lock_vmobject, readable, writeable);
+    return map_individual_page_impl(page_index, page, should_lock_vmobject, readable, writeable, stale_pages);
 }
 
 bool Region::remap_vmobject_page(size_t page_index, NonnullRefPtr<PhysicalRAMPage> physical_page, ShouldLockVMObject should_lock_vmobject)
@@ -339,8 +367,9 @@ bool Region::remap_vmobject_page(size_t page_index, NonnullRefPtr<PhysicalRAMPag
     if (!translate_vmobject_page(page_index))
         return true;
 
-    bool success = map_individual_page_impl(page_index, physical_page, should_lock_vmobject, is_readable(), is_writable());
-    MemoryManager::flush_tlb(m_page_directory, vaddr_from_page_index(page_index));
+    StalePages stale_pages;
+    bool success = map_individual_page_impl(page_index, physical_page, should_lock_vmobject, is_readable(), is_writable(), stale_pages);
+    flush_stale_pages(stale_pages);
     return success;
 }
 
@@ -360,28 +389,40 @@ void Region::unmap_with_locks_held(ShouldFlushTLB should_flush_tlb, SpinlockLock
     // the page directory entry. So we can only release the page tables once the TLBs are flushed.
     Array<RefPtr<PhysicalRAMPage>, 32> released_page_tables;
     size_t released_page_table_count = 0;
-    size_t first_unflushed_page = 0;
-    auto flush_and_release_page_tables = [&](size_t end_page) {
+    StalePages stale_pages;
+    auto flush_and_release_page_tables = [&] {
         if (should_flush_tlb == ShouldFlushTLB::Yes)
-            MemoryManager::flush_tlb(m_page_directory, vaddr_from_page_index(first_unflushed_page), end_page - first_unflushed_page);
+            flush_stale_pages(stale_pages);
+        stale_pages = {};
         for (auto& page_table : released_page_tables)
             page_table = nullptr;
         released_page_table_count = 0;
-        first_unflushed_page = end_page;
     };
 
     size_t count = page_count();
-    for (size_t i = 0; i < count; ++i) {
-        auto vaddr = vaddr_from_page_index(i);
-        auto page_table = MM.release_pte(*m_page_directory, vaddr, i == count - 1 ? MemoryManager::IsLastPTERelease::Yes : MemoryManager::IsLastPTERelease::No);
-        if (!page_table)
-            continue;
-        released_page_tables[released_page_table_count++] = move(page_table);
-        if (released_page_table_count == released_page_tables.size())
-            flush_and_release_page_tables(i + 1);
+    for (size_t page_index = 0; page_index < count;) {
+        auto page_vaddr = vaddr_from_page_index(page_index);
+        size_t next_page_index = min(count, page_index + 512 - (page_vaddr.get() / PAGE_SIZE) % 512);
+        // Nothing has been mapped here if there is no page table.
+        if (auto* entries = MM.pte(*m_page_directory, page_vaddr)) {
+            for (size_t i = page_index; i < next_page_index; ++i) {
+                auto& entry = entries[i - page_index];
+                if (entry.is_null())
+                    continue;
+                entry.clear();
+                stale_pages.add(i);
+            }
+            if (auto page_table = MM.release_pte(*m_page_directory, page_vaddr, MemoryManager::IsLastPTERelease::Yes)) {
+                // Flushing any page also flushes the cached page directory entries.
+                stale_pages.add(page_index);
+                released_page_tables[released_page_table_count++] = move(page_table);
+                if (released_page_table_count == released_page_tables.size())
+                    flush_and_release_page_tables();
+            }
+        }
+        page_index = next_page_index;
     }
-    if (first_unflushed_page < count)
-        flush_and_release_page_tables(count);
+    flush_and_release_page_tables();
     m_page_directory = nullptr;
 }
 
@@ -411,9 +452,10 @@ ErrorOr<void> Region::map_impl(PageDirectory& page_directory, ShouldLockVMObject
     set_page_directory(page_directory);
     constexpr size_t page_table_coverage = 512 * PAGE_SIZE;
     bool out_of_memory = false;
+    StalePages stale_pages;
     size_t page_index = 0;
     while (page_index < page_count()) {
-        if (map_individual_page_impl(page_index, should_lock_vmobject, readable, writeable)) {
+        if (map_individual_page_impl(page_index, should_lock_vmobject, readable, writeable, stale_pages)) {
             ++page_index;
             continue;
         }
@@ -424,7 +466,7 @@ ErrorOr<void> Region::map_impl(PageDirectory& page_directory, ShouldLockVMObject
         page_index = (next_page_table - vaddr().get()) / PAGE_SIZE;
     }
     if (should_flush_tlb == ShouldFlushTLB::Yes)
-        MemoryManager::flush_tlb(m_page_directory, vaddr(), page_count());
+        flush_stale_pages(stale_pages);
     if (out_of_memory)
         return ENOMEM;
     return {};
@@ -481,19 +523,18 @@ ErrorOr<void> Region::map(PageDirectory& page_directory, PhysicalAddress paddr, 
 {
     SpinlockLocker page_lock(page_directory.get_lock());
     set_page_directory(page_directory);
+    StalePages stale_pages;
     size_t page_index = 0;
     while (page_index < page_count()) {
-        if (!map_individual_page_impl(page_index, paddr))
+        if (!map_individual_page_impl(page_index, paddr, stale_pages))
             break;
         ++page_index;
         paddr = paddr.offset(PAGE_SIZE);
     }
-    if (page_index > 0) {
-        if (should_flush_tlb == ShouldFlushTLB::Yes)
-            MemoryManager::flush_tlb(m_page_directory, vaddr(), page_index);
-        if (page_index == page_count())
-            return {};
-    }
+    if (should_flush_tlb == ShouldFlushTLB::Yes)
+        flush_stale_pages(stale_pages);
+    if (page_index == page_count())
+        return {};
     return ENOMEM;
 }
 
