@@ -48,7 +48,7 @@ private:
     virtual ErrorOr<size_t> read_bytes_locked(off_t, size_t, UserOrKernelBuffer& buffer, OpenFileDescription*) const override;
     virtual ErrorOr<size_t> write_bytes_locked(off_t, size_t, UserOrKernelBuffer const& buffer, OpenFileDescription*) override;
 
-    ErrorOr<size_t> do_io_on_content_space(Memory::Region& mapping_region, size_t offset, size_t io_size, UserOrKernelBuffer& buffer, bool write);
+    ErrorOr<size_t> do_io_on_content_space(size_t offset, size_t io_size, UserOrKernelBuffer& buffer, bool write);
 
     struct Child {
         NonnullOwnPtr<KString> name;
@@ -76,10 +76,13 @@ private:
 
         constexpr static size_t block_size = 4 * KiB;
 
-        Memory::AnonymousVMObject& vmobject() { return *m_content_buffer_vmobject; }
-        Memory::AnonymousVMObject const& vmobject() const { return *m_content_buffer_vmobject; }
+        void read(size_t offset, Bytes) const;
+        void write(size_t offset, ReadonlyBytes);
+        void clear_from(size_t offset);
 
     private:
+        Memory::PhysicalRAMPage& page() const;
+
         explicit DataBlock(RAMFS& filesystem, NonnullLockRefPtr<Memory::AnonymousVMObject> content_buffer_vmobject)
             : m_filesystem(filesystem)
             , m_content_buffer_vmobject(move(content_buffer_vmobject))

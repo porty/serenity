@@ -11,6 +11,7 @@
 #include <AK/HashTable.h>
 #include <AK/IntrusiveRedBlackTree.h>
 #include <Kernel/Forward.h>
+#include <Kernel/Interrupts/InterruptDisabler.h>
 #include <Kernel/Locking/Spinlock.h>
 #include <Kernel/Memory/AllocationStrategy.h>
 #include <Kernel/Memory/MemorySections.h>
@@ -230,6 +231,16 @@ public:
     PhysicalAddress get_physical_address(PhysicalRAMPage const&);
 
     void copy_physical_page(PhysicalRAMPage&, u8 page_buffer[PAGE_SIZE]);
+
+    // Gives the callback access to the content of a page, without the need to flush the TLBs of all processors like for a region.
+    // The callback runs with interrupts disabled, so it has to be short, and it can't access memory that may cause a page fault.
+    template<typename Callback>
+    void with_mapped_physical_page(PhysicalRAMPage& page, Callback callback)
+    {
+        InterruptDisabler disabler;
+        callback(quickmap_page(page));
+        unquickmap_page();
+    }
 
     IterationDecision for_each_physical_memory_range(Function<IterationDecision(PhysicalMemoryRange const&)>);
 

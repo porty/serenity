@@ -8,6 +8,7 @@
 #include <Kernel/FileSystem/RAMBackedFileType.h>
 #include <Kernel/FileSystem/RAMFS/FileSystem.h>
 #include <Kernel/FileSystem/RAMFS/Inode.h>
+#include <Kernel/Memory/MemoryManager.h>
 #include <Kernel/Tasks/Process.h>
 
 namespace Kernel {
@@ -85,6 +86,32 @@ RAMFSInode::DataBlock::~DataBlock()
     MUST(m_filesystem.update_size(-DataBlock::block_size));
 }
 
+Memory::PhysicalRAMPage& RAMFSInode::DataBlock::page() const
+{
+    static_assert(block_size == PAGE_SIZE);
+    auto& page = m_content_buffer_vmobject->physical_pages()[0];
+    VERIFY(page);
+    return *page;
+}
+
+void RAMFSInode::DataBlock::read(size_t offset, Bytes bytes) const
+{
+    VERIFY(offset <= block_size && bytes.size() <= block_size - offset);
+    MM.with_mapped_physical_page(page(), [&](u8 const* content) { memcpy(bytes.data(), content + offset, bytes.size()); });
+}
+
+void RAMFSInode::DataBlock::write(size_t offset, ReadonlyBytes bytes)
+{
+    VERIFY(offset <= block_size && bytes.size() <= block_size - offset);
+    MM.with_mapped_physical_page(page(), [&](u8* content) { memcpy(content + offset, bytes.data(), bytes.size()); });
+}
+
+void RAMFSInode::DataBlock::clear_from(size_t offset)
+{
+    VERIFY(offset <= block_size);
+    MM.with_mapped_physical_page(page(), [&](u8* content) { memset(content + offset, 0, block_size - offset); });
+}
+
 ErrorOr<void> RAMFSInode::ensure_allocated_blocks(size_t offset, size_t io_size)
 {
     VERIFY(m_inode_lock.is_locked());
@@ -119,8 +146,7 @@ ErrorOr<size_t> RAMFSInode::read_bytes_from_content_space(size_t offset, size_t 
     VERIFY(m_metadata.size >= 0);
     if (offset >= static_cast<size_t>(m_metadata.size))
         return 0;
-    auto mapping_region = TRY(MM.allocate_kernel_region(DataBlock::block_size, "RAMFSInode Mapping Region"sv, Memory::Region::Access::Read, AllocationStrategy::Reserve));
-    return const_cast<RAMFSInode&>(*this).do_io_on_content_space(*mapping_region, offset, io_size, buffer, false);
+    return const_cast<RAMFSInode&>(*this).do_io_on_content_space(offset, io_size, buffer, false);
 }
 
 ErrorOr<size_t> RAMFSInode::read_bytes_locked(off_t offset, size_t size, UserOrKernelBuffer& buffer, OpenFileDescription*) const
@@ -133,8 +159,7 @@ ErrorOr<size_t> RAMFSInode::read_bytes_locked(off_t offset, size_t size, UserOrK
 ErrorOr<size_t> RAMFSInode::write_bytes_to_content_space(size_t offset, size_t io_size, UserOrKernelBuffer const& buffer)
 {
     VERIFY(m_inode_lock.is_locked());
-    auto mapping_region = TRY(MM.allocate_kernel_region(DataBlock::block_size, "RAMFSInode Mapping Region"sv, Memory::Region::Access::Write, AllocationStrategy::Reserve));
-    return do_io_on_content_space(*mapping_region, offset, io_size, const_cast<UserOrKernelBuffer&>(buffer), true);
+    return do_io_on_content_space(offset, io_size, const_cast<UserOrKernelBuffer&>(buffer), true);
 }
 
 ErrorOr<size_t> RAMFSInode::write_bytes_locked(off_t offset, size_t size, UserOrKernelBuffer const& buffer, OpenFileDescription*)
@@ -159,7 +184,7 @@ ErrorOr<size_t> RAMFSInode::write_bytes_locked(off_t offset, size_t size, UserOr
     return nwritten;
 }
 
-ErrorOr<size_t> RAMFSInode::do_io_on_content_space(Memory::Region& mapping_region, size_t offset, size_t io_size, UserOrKernelBuffer& buffer, bool write)
+ErrorOr<size_t> RAMFSInode::do_io_on_content_space(size_t offset, size_t io_size, UserOrKernelBuffer& buffer, bool write)
 {
     VERIFY(m_inode_lock.is_locked());
     size_t remaining_bytes = 0;
@@ -173,6 +198,12 @@ ErrorOr<size_t> RAMFSInode::do_io_on_content_space(Memory::Region& mapping_regio
         remaining_bytes = io_size;
     }
     VERIFY(remaining_bytes != 0);
+
+    // Mapping the blocks into the kernel's address space and removing the mapping again would interrupt all other processors.
+    // Each processor has a page that it can use for this without that, but only while nothing causes a page fault.
+    // So this has to take a detour, since accessing the buffer of a process may cause one.
+    // This is always written before it's read, so don't waste time by initializing it.
+    [[gnu::uninitialized]] u8 bounce_buffer[DataBlock::block_size];
 
     UserOrKernelBuffer current_buffer = buffer.offset(0);
     auto block_start_index = offset / DataBlock::block_size;
@@ -198,13 +229,14 @@ ErrorOr<size_t> RAMFSInode::do_io_on_content_space(Memory::Region& mapping_regio
             return Error::from_errno(EIO);
         }
 
-        NonnullLockRefPtr<Memory::AnonymousVMObject> block_vmobject = block->vmobject();
-        mapping_region.set_vmobject(block_vmobject);
-        mapping_region.remap();
-        if (write)
-            TRY(current_buffer.read(mapping_region.vaddr().offset(offset_in_block).as_ptr(), 0, current_io_size));
-        else
-            TRY(current_buffer.write(mapping_region.vaddr().offset(offset_in_block).as_ptr(), 0, current_io_size));
+        Bytes bytes { bounce_buffer, current_io_size };
+        if (write) {
+            TRY(current_buffer.read(bytes));
+            block->write(offset_in_block, bytes);
+        } else {
+            block->read(offset_in_block, bytes);
+            TRY(current_buffer.write(bytes));
+        }
         current_buffer = current_buffer.offset(current_io_size);
         nio += current_io_size;
         remaining_bytes -= current_io_size;
@@ -349,14 +381,8 @@ ErrorOr<void> RAMFSInode::truncate_locked(u64 size)
     TRY(truncate_to_block_index(block_index));
 
     u64 last_possible_block_index = size / DataBlock::block_size;
-    if ((size % DataBlock::block_size != 0) && m_blocks[last_possible_block_index]) {
-        auto mapping_region = TRY(MM.allocate_kernel_region(DataBlock::block_size, "RAMFSInode Mapping Region"sv, Memory::Region::Access::Write, AllocationStrategy::Reserve));
-        VERIFY(m_blocks[last_possible_block_index]);
-        NonnullLockRefPtr<Memory::AnonymousVMObject> block_vmobject = m_blocks[last_possible_block_index]->vmobject();
-        mapping_region->set_vmobject(block_vmobject);
-        mapping_region->remap();
-        memset(mapping_region->vaddr().offset(size % DataBlock::block_size).as_ptr(), 0, DataBlock::block_size - (size % DataBlock::block_size));
-    }
+    if ((size % DataBlock::block_size != 0) && m_blocks[last_possible_block_index])
+        m_blocks[last_possible_block_index]->clear_from(size % DataBlock::block_size);
     m_metadata.size = size;
     did_modify_metadata();
     did_modify_contents();
