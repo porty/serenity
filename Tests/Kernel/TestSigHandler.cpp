@@ -4,8 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Atomic.h>
 #include <AK/Platform.h>
+#include <AK/Time.h>
 #include <LibTest/TestCase.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,6 +150,81 @@ TEST_CASE(signals_are_not_lost_when_returning_from_a_handler)
     while (waitpid(-1, nullptr, 0) > 0) { }
     signal(SIGUSR1, SIG_DFL);
     signal(SIGUSR2, SIG_DFL);
+}
+
+static int s_wakeup_pipe[2];
+
+TEST_CASE(signal_that_arrives_just_before_blocking_is_handled)
+{
+    // The handler provides the data that the reader waits for. If the reader goes to sleep without running the handler first, it only
+    // wakes up once we give up.
+    signal(SIGUSR1, [](int) {
+        char from_handler = 'h';
+        (void)write(s_wakeup_pipe[1], &from_handler, 1);
+    });
+    EXPECT_EQ(pipe(s_wakeup_pipe), 0);
+
+    constexpr size_t rounds = 300;
+    static Atomic<size_t> s_rounds_started;
+    static Atomic<size_t> s_rounds_finished;
+    static Atomic<bool> s_done;
+
+    pthread_t reader;
+    EXPECT_EQ(pthread_create(&reader, nullptr, [](void*) -> void* {
+        for (size_t i = 0; i < rounds; ++i) {
+            s_rounds_started = i + 1;
+            char byte = 0;
+            while (read(s_wakeup_pipe[0], &byte, 1) < 0 && errno == EINTR) { }
+            if (s_done)
+                break;
+            if (byte != 'h') {
+                // This was the timeout, so the handler has only written its byte now.
+                (void)read(s_wakeup_pipe[0], &byte, 1);
+            }
+            s_rounds_finished = i + 1;
+        }
+        return nullptr;
+    }, nullptr), 0);
+
+    // This holds the process lock most of the time, so the reader often has to wait for that before it gets to block. If the signal
+    // arrives by then, it is dispatched as soon as the reader runs again, which is still in the middle of read().
+    pthread_t busy_thread;
+    EXPECT_EQ(pthread_create(&busy_thread, nullptr, [](void*) -> void* {
+        static u8 s_buffer[256 * KiB];
+        int fd = open("/dev/zero", O_RDONLY);
+        while (!s_done)
+            (void)read(fd, s_buffer, sizeof(s_buffer));
+        close(fd);
+        return nullptr;
+    }, nullptr), 0);
+
+    size_t signals_handled_too_late = 0;
+    for (size_t i = 0; i < rounds && signals_handled_too_late < 3; ++i) {
+        // Don't sleep here, as the signal has to arrive right after the reader says that it is about to block.
+        while (s_rounds_started != i + 1) { }
+        EXPECT_EQ(pthread_kill(reader, SIGUSR1), 0);
+
+        auto start = MonotonicTime::now();
+        bool timed_out = false;
+        while (s_rounds_finished != i + 1) {
+            if (!timed_out && MonotonicTime::now() - start > Duration::from_seconds(2)) {
+                timed_out = true;
+                ++signals_handled_too_late;
+                char from_timeout = 't';
+                EXPECT_EQ(write(s_wakeup_pipe[1], &from_timeout, 1), 1);
+            }
+        }
+    }
+    EXPECT_EQ(signals_handled_too_late, 0u);
+
+    s_done = true;
+    if (signals_handled_too_late > 0) {
+        // We gave up early, so the reader may still be waiting.
+        EXPECT_EQ(write(s_wakeup_pipe[1], "x", 1), 1);
+    }
+    EXPECT_EQ(pthread_join(busy_thread, nullptr), 0);
+    EXPECT_EQ(pthread_join(reader, nullptr), 0);
+    signal(SIGUSR1, SIG_DFL);
 }
 
 #if ARCH(X86_64) || ARCH(AARCH64)
