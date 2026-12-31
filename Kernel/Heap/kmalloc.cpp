@@ -372,6 +372,7 @@ struct KmallocGlobalData {
             auto* pte = MM.pte(MM.kernel_page_directory(), vaddr);
             VERIFY(pte);
             pte->set_physical_page_base(page.paddr().get());
+            // NOTE: This page must never be unmapped or changed, since Processor::flush_tlb_local() doesn't always flush global pages.
             pte->set_global(true);
             pte->set_user_allowed(false);
             pte->set_writable(true);
