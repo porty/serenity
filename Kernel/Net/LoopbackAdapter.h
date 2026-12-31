@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <Kernel/Net/NetworkAdapter.h>
 
 namespace Kernel {
@@ -26,6 +27,13 @@ public:
     virtual bool link_up() override { return true; }
     virtual bool link_full_duplex() override { return true; }
     virtual int link_speed() override { return 1000; }
+
+    // This is only useful to test how protocols deal with packet loss.
+    static bool drops_all_packets() { return s_drops_all_packets.load(); }
+    static void set_drops_all_packets(bool value) { s_drops_all_packets.store(value); }
+
+private:
+    static Atomic<bool, AK::MemoryOrder::memory_order_relaxed> s_drops_all_packets;
 };
 
 }

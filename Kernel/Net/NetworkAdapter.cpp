@@ -103,6 +103,12 @@ void NetworkAdapter::fill_in_ipv6_header(PacketWithTimestamp& packet, IPv6Addres
     ipv6.set_hop_limit(hop_limit);
 }
 
+void NetworkAdapter::did_drop_packet()
+{
+    InterruptDisabler disabler;
+    m_packets_dropped++;
+}
+
 void NetworkAdapter::did_receive(ReadonlyBytes payload)
 {
     InterruptDisabler disabler;

@@ -9,6 +9,7 @@
 #include <AK/JsonObject.h>
 #include <LibCore/File.h>
 #include <LibTest/TestCase.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -593,6 +594,60 @@ TEST_CASE(lost_window_update)
     close(client);
     close(server);
     close(raw);
+}
+
+static bool set_drop_loopback_packets(bool value)
+{
+    int fd = open("/sys/kernel/conf/drop_loopback_packets", O_WRONLY);
+    if (fd < 0)
+        return false;
+    bool success = write(fd, value ? "1" : "0", 1) == 1;
+    close(fd);
+    return success;
+}
+
+TEST_CASE(lost_end_of_stream)
+{
+    if (!set_drop_loopback_packets(false)) {
+        warnln("Skipping this test, since only root can make the kernel drop packets");
+        return;
+    }
+
+    for (bool other_direction_is_closed : { false, true }) {
+        for (bool lose_data : { false, true }) {
+            auto [client, server] = connect_over_loopback();
+            char buffer[16];
+            if (other_direction_is_closed) {
+                EXPECT_EQ(shutdown(server, SHUT_WR), 0);
+                EXPECT_EQ(read(client, buffer, sizeof(buffer)), 0);
+            }
+            if (!lose_data)
+                EXPECT_EQ(write(client, "end", 3), 3);
+            usleep(20'000);
+
+            auto dropped_before = dropped_loopback_packets();
+            EXPECT(set_drop_loopback_packets(true));
+            if (lose_data)
+                EXPECT_EQ(write(client, "end", 3), 3);
+            EXPECT_EQ(close(client), 0);
+            usleep(20'000);
+            EXPECT(set_drop_loopback_packets(false));
+            EXPECT(dropped_loopback_packets() > dropped_before);
+
+            size_t received = 0;
+            ssize_t nread = -1;
+            pollfd pfd { server, POLLIN, 0 };
+            while (poll(&pfd, 1, 10'000) == 1) {
+                nread = read(server, buffer, sizeof(buffer));
+                if (nread <= 0)
+                    break;
+                received += nread;
+            }
+            EXPECT_EQ(received, 3u);
+            EXPECT_EQ(nread, 0);
+            close(server);
+        }
+    }
 }
 
 TEST_CASE(connect_to_itself)

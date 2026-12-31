@@ -30,9 +30,15 @@ LoopbackAdapter::LoopbackAdapter(StringView interface_name)
 
 LoopbackAdapter::~LoopbackAdapter() = default;
 
+Atomic<bool, AK::MemoryOrder::memory_order_relaxed> LoopbackAdapter::s_drops_all_packets { false };
+
 void LoopbackAdapter::send_raw(ReadonlyBytes payload)
 {
     dbgln_if(LOOPBACK_DEBUG, "LoopbackAdapter: Sending {} byte(s) to myself.", payload.size());
+    if (drops_all_packets()) {
+        did_drop_packet();
+        return;
+    }
     did_receive(payload);
 }
 

@@ -123,6 +123,7 @@ protected:
     NetworkAdapter(StringView);
     void set_mac_address(MACAddress const& mac_address) { m_mac_address = mac_address; }
     void did_receive(ReadonlyBytes);
+    void did_drop_packet();
     virtual void send_raw(ReadonlyBytes) = 0;
     void autoconfigure_link_local_ipv6();
 

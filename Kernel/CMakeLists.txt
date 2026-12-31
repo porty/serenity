@@ -225,6 +225,7 @@ set(KERNEL_SOURCES
     FileSystem/SysFS/Subsystems/Kernel/Configuration/CapsLockRemap.cpp
     FileSystem/SysFS/Subsystems/Kernel/Configuration/CoredumpDirectory.cpp
     FileSystem/SysFS/Subsystems/Kernel/Configuration/Directory.cpp
+    FileSystem/SysFS/Subsystems/Kernel/Configuration/DropLoopbackPackets.cpp
     FileSystem/SysFS/Subsystems/Kernel/Configuration/DumpKmallocStack.cpp
     FileSystem/SysFS/Subsystems/Kernel/Configuration/StringVariable.cpp
     FileSystem/SysFS/Subsystems/Kernel/Configuration/UBSANDeadly.cpp

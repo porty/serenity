@@ -73,6 +73,8 @@ and other kernel-related data to userspace.
 This subdirectory includes global settings of the kernel.
 
 -   **`caps_lock_to_ctrl`** - This node controls remapping of of caps lock to the Ctrl key.
+-   **`drop_loopback_packets`** - This node controls whether the loopback adapter drops all packets. This is only useful to test
+    how programs and protocols deal with packet loss.
 -   **`kmalloc_stacks`** - This node controls whether to send information about kmalloc to debug log.
 -   **`ubsan_is_deadly`** - This node controls the deadliness of the kernel undefined behavior
     sanitizer errors.
