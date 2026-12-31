@@ -5,6 +5,7 @@
  */
 
 #include <AK/Atomic.h>
+#include <AK/ByteString.h>
 #include <AK/Platform.h>
 #include <AK/Time.h>
 #include <LibTest/TestCase.h>
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -163,7 +165,7 @@ TEST_CASE(signal_that_arrives_just_before_blocking_is_handled)
         char from_handler = 'h';
         (void)write(s_wakeup_pipe[1], &from_handler, 1);
     });
-    EXPECT_EQ(pipe(s_wakeup_pipe), 0);
+    VERIFY(pipe(s_wakeup_pipe) == 0);
 
     constexpr size_t rounds = 300;
     static Atomic<size_t> s_rounds_started;
@@ -215,6 +217,8 @@ TEST_CASE(signal_that_arrives_just_before_blocking_is_handled)
     }
     EXPECT_EQ(pthread_join(busy_thread, nullptr), 0);
     EXPECT_EQ(pthread_join(reader, nullptr), 0);
+    EXPECT_EQ(close(s_wakeup_pipe[0]), 0);
+    EXPECT_EQ(close(s_wakeup_pipe[1]), 0);
     signal(SIGUSR1, SIG_DFL);
 }
 
@@ -224,7 +228,7 @@ TEST_CASE(partial_transfers_are_reported_after_a_signal)
 {
     signal(SIGALRM, [](int) { s_alarm_handled = true; });
     int fds[2];
-    EXPECT_EQ(pipe(fds), 0);
+    VERIFY(pipe(fds) == 0);
 
     // There is only enough data for the first buffer.
     EXPECT_EQ(write(fds[1], "abcd", 4), 4);
@@ -247,6 +251,31 @@ TEST_CASE(partial_transfers_are_reported_after_a_signal)
 
     EXPECT_EQ(close(fds[0]), 0);
     EXPECT_EQ(close(fds[1]), 0);
+    signal(SIGALRM, SIG_DFL);
+}
+
+TEST_CASE(opening_a_fifo_without_a_peer_is_interrupted)
+{
+    signal(SIGALRM, [](int) { s_alarm_handled = true; });
+    char path[] = "/tmp/fifo.XXXXXX";
+    VERIFY(mkdtemp(path));
+    auto fifo = ByteString::formatted("{}/fifo", path);
+    VERIFY(mkfifo(fifo.characters(), 0600) == 0);
+
+    for (int flags : { O_RDONLY, O_WRONLY }) {
+        s_alarm_handled = false;
+        alarm(1);
+        int fd = open(fifo.characters(), flags);
+        EXPECT_EQ(fd, -1);
+        EXPECT_EQ(errno, EINTR);
+        EXPECT(s_alarm_handled);
+    }
+    // The interrupted attempts don't count as readers.
+    EXPECT_EQ(open(fifo.characters(), O_WRONLY | O_NONBLOCK), -1);
+    EXPECT_EQ(errno, ENXIO);
+
+    EXPECT_EQ(unlink(fifo.characters()), 0);
+    EXPECT_EQ(rmdir(path), 0);
     signal(SIGALRM, SIG_DFL);
 }
 
