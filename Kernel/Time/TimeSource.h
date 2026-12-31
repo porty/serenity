@@ -29,6 +29,9 @@ public:
     virtual u64 read_counter_raw() const = 0;
     u64 read_counter();
 
+    // Like read_counter(), but the CPU may read the counter a few instructions early or late, which is faster.
+    virtual u64 read_counter_unordered() { return read_counter(); }
+
     u64 update_time(u64& seconds_since_boot, u64& ticks_this_second, bool query_only);
 
     u64 counter_last_read() const { return m_counter_last_read; }

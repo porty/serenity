@@ -83,7 +83,7 @@ ErrorOr<void> TimeManagement::register_rtc(NonnullOwnPtr<RealTimeClock> rtc)
 u64 TimeManagement::scheduler_current_time()
 {
     // FIXME: Take a closer look at this
-    return m_time_source->read_counter();
+    return m_time_source->read_counter_unordered();
 }
 
 Duration TimeManagement::current_time(clockid_t clock_id)

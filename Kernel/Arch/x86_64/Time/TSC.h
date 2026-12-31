@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Types.h>
+#include <Kernel/Arch/x86_64/ASM_wrapper.h>
 #include <Kernel/Library/NonnullLockRefPtr.h>
 #include <Kernel/Time/TimeSource.h>
 
@@ -23,6 +24,7 @@ public:
     virtual HardwareTimerType timer_type() const override { return HardwareTimerType::TSC; }
 
     virtual u64 read_counter_raw() const override;
+    virtual u64 read_counter_unordered() override { return read_tsc(); }
     virtual u64 frequency() const override { return m_frequency; }
     // We never set CR4.TSD, so programs can use RDTSC.
     virtual TimePageCounter userspace_counter() const override { return TimePageCounter::X86TSC; }

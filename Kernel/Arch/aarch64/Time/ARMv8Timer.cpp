@@ -86,6 +86,11 @@ u64 ARMv8Timer::read_counter_raw() const
     return Aarch64::CNTVCT_EL0::read().VirtualCount;
 }
 
+u64 ARMv8Timer::read_counter_unordered()
+{
+    return Aarch64::CNTVCT_EL0::read().VirtualCount;
+}
+
 void ARMv8Timer::set_compare(u64 compare)
 {
     Aarch64::CNTV_CVAL_EL0::write(Aarch64::CNTV_CVAL_EL0 {
