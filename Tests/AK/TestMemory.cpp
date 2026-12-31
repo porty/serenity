@@ -38,6 +38,36 @@ TEST_CASE(bitap)
     EXPECT_NE(result, nullptr);
 }
 
+TEST_CASE(memmem_matches_simple_search)
+{
+    // Different lengths use different algorithms.
+    // There are only two different bytes here, so that there are lots of partial matches.
+    u32 state = 1;
+    auto next_byte = [&] {
+        state = state * 1103515245 + 12345;
+        return static_cast<u8>('a' + ((state >> 16) & 1));
+    };
+    for (size_t haystack_length : { 1, 2, 7, 31, 32, 33, 255, 256, 257, 600 }) {
+        Vector<u8> haystack;
+        for (size_t i = 0; i < haystack_length; ++i)
+            haystack.append(next_byte());
+        for (size_t needle_length = 1; needle_length <= min<size_t>(haystack_length, 40); ++needle_length) {
+            Vector<u8> random_needle;
+            for (size_t i = 0; i < needle_length; ++i)
+                random_needle.append(next_byte());
+            auto last_bytes = haystack.span().slice(haystack_length - needle_length);
+            for (ReadonlyBytes needle : { ReadonlyBytes { random_needle }, ReadonlyBytes { last_bytes } }) {
+                Optional<size_t> expected;
+                for (size_t i = 0; i + needle_length <= haystack_length && !expected.has_value(); ++i) {
+                    if (haystack.span().slice(i, needle_length) == needle)
+                        expected = i;
+                }
+                EXPECT_EQ(AK::memmem_optional(haystack.data(), haystack.size(), needle.data(), needle.size()), expected);
+            }
+        }
+    }
+}
+
 TEST_CASE(kmp_one_chunk)
 {
     Array<u8, 8> haystack { 1, 0, 1, 2, 3, 4, 5, 0 };

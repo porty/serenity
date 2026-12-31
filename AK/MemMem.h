@@ -179,6 +179,17 @@ inline Optional<size_t> memmem_optional(void const* haystack, size_t haystack_le
         return {};
     }
 
+    // Bitap has to fill a table first, which takes longer than searching a few bytes, such as a path.
+    if (needle_length < 32 && haystack_length <= 256) {
+        auto const* haystack_bytes = (u8 const*)haystack;
+        auto const* needle_bytes = (u8 const*)needle;
+        for (size_t i = 0; i <= haystack_length - needle_length; ++i) {
+            if (haystack_bytes[i] == needle_bytes[0] && __builtin_memcmp(haystack_bytes + i, needle_bytes, needle_length) == 0)
+                return i;
+        }
+        return {};
+    }
+
     if (needle_length < 32) {
         auto const* ptr = Detail::bitap_bitwise(haystack, haystack_length, needle, needle_length);
         if (ptr)
