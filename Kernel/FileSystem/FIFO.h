@@ -51,6 +51,8 @@ private:
     explicit FIFO(UserID, NonnullOwnPtr<DoubleBuffer> buffer);
 
     unsigned m_writers { 0 };
+    u64 m_times_opened_for_reading { 0 };
+    u64 m_times_opened_for_writing { 0 };
     unsigned m_readers { 0 };
     NonnullOwnPtr<DoubleBuffer> m_buffer;
 

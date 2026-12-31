@@ -34,8 +34,10 @@ ErrorOr<NonnullRefPtr<OpenFileDescription>> FIFO::open_direction(FIFO::Direction
     auto description = TRY(OpenFileDescription::try_create(*this));
     if (direction == Direction::Reader) {
         ++m_readers;
+        ++m_times_opened_for_reading;
     } else if (direction == Direction::Writer) {
         ++m_writers;
+        ++m_times_opened_for_writing;
     }
     evaluate_block_conditions();
     description->set_fifo_direction({}, direction);
@@ -43,17 +45,22 @@ ErrorOr<NonnullRefPtr<OpenFileDescription>> FIFO::open_direction(FIFO::Direction
     if (direction == Direction::Reader) {
         m_read_open_queue.wake_all();
 
-        if (block == ShouldBlock::Yes && m_writers == 0) {
+        // The queue may still remember an earlier wakeup, and the writer may be gone again by the time we run.
+        auto times_opened = m_times_opened_for_writing;
+        while (block == ShouldBlock::Yes && m_writers == 0 && m_times_opened_for_writing == times_opened) {
             locker.unlock();
-            m_write_open_queue.wait_forever("FIFO"sv);
+            if (m_write_open_queue.wait_on({}, "FIFO"sv).was_interrupted())
+                return EINTR;
             locker.lock();
         }
     } else if (direction == Direction::Writer) {
         m_write_open_queue.wake_all();
 
-        if (m_readers == 0) {
+        auto times_opened = m_times_opened_for_reading;
+        while (m_readers == 0 && m_times_opened_for_reading == times_opened) {
             locker.unlock();
-            m_read_open_queue.wait_forever("FIFO"sv);
+            if (m_read_open_queue.wait_on({}, "FIFO"sv).was_interrupted())
+                return EINTR;
             locker.lock();
         }
     }
