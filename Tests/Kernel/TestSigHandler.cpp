@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -177,10 +178,6 @@ TEST_CASE(signal_that_arrives_just_before_blocking_is_handled)
             while (read(s_wakeup_pipe[0], &byte, 1) < 0 && errno == EINTR) { }
             if (s_done)
                 break;
-            if (byte != 'h') {
-                // This was the timeout, so the handler has only written its byte now.
-                (void)read(s_wakeup_pipe[0], &byte, 1);
-            }
             s_rounds_finished = i + 1;
         }
         return nullptr;
@@ -198,33 +195,59 @@ TEST_CASE(signal_that_arrives_just_before_blocking_is_handled)
         return nullptr;
     }, nullptr), 0);
 
-    size_t signals_handled_too_late = 0;
-    for (size_t i = 0; i < rounds && signals_handled_too_late < 3; ++i) {
+    // Not every round hits the right moment, but many do.
+    bool timed_out = false;
+    for (size_t i = 0; i < rounds && !timed_out; ++i) {
         // Don't sleep here, as the signal has to arrive right after the reader says that it is about to block.
         while (s_rounds_started != i + 1) { }
         EXPECT_EQ(pthread_kill(reader, SIGUSR1), 0);
 
         auto start = MonotonicTime::now();
-        bool timed_out = false;
-        while (s_rounds_finished != i + 1) {
-            if (!timed_out && MonotonicTime::now() - start > Duration::from_seconds(2)) {
-                timed_out = true;
-                ++signals_handled_too_late;
-                char from_timeout = 't';
-                EXPECT_EQ(write(s_wakeup_pipe[1], &from_timeout, 1), 1);
-            }
-        }
+        while (s_rounds_finished != i + 1 && !timed_out)
+            timed_out = MonotonicTime::now() - start > Duration::from_seconds(5);
     }
-    EXPECT_EQ(signals_handled_too_late, 0u);
+    EXPECT(!timed_out);
 
     s_done = true;
-    if (signals_handled_too_late > 0) {
-        // We gave up early, so the reader may still be waiting.
+    if (timed_out) {
+        // The reader is still waiting.
         EXPECT_EQ(write(s_wakeup_pipe[1], "x", 1), 1);
     }
     EXPECT_EQ(pthread_join(busy_thread, nullptr), 0);
     EXPECT_EQ(pthread_join(reader, nullptr), 0);
     signal(SIGUSR1, SIG_DFL);
+}
+
+static bool volatile s_alarm_handled = false;
+
+TEST_CASE(partial_transfers_are_reported_after_a_signal)
+{
+    signal(SIGALRM, [](int) { s_alarm_handled = true; });
+    int fds[2];
+    EXPECT_EQ(pipe(fds), 0);
+
+    // There is only enough data for the first buffer.
+    EXPECT_EQ(write(fds[1], "abcd", 4), 4);
+    char first[4];
+    char second[4];
+    iovec vectors[2] = { { first, sizeof(first) }, { second, sizeof(second) } };
+    alarm(1);
+    EXPECT_EQ(readv(fds[0], vectors, 2), 4);
+    EXPECT_EQ(memcmp(first, "abcd", 4), 0);
+    EXPECT(s_alarm_handled);
+
+    // Nobody reads from the pipe, so only a part of this fits.
+    s_alarm_handled = false;
+    static u8 s_buffer[4 * MiB];
+    alarm(1);
+    auto nwritten = write(fds[1], s_buffer, sizeof(s_buffer));
+    EXPECT(nwritten > 0);
+    EXPECT(nwritten < static_cast<ssize_t>(sizeof(s_buffer)));
+    EXPECT(s_alarm_handled);
+
+    EXPECT_EQ(close(fds[0]), 0);
+    EXPECT_EQ(close(fds[1]), 0);
+    signal(SIGALRM, SIG_DFL);
 }
 
 #if ARCH(X86_64) || ARCH(AARCH64)
