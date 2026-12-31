@@ -61,6 +61,13 @@ ErrorOr<NonnullLockRefPtr<VMObject>> AnonymousVMObject::try_clone()
     // or reset all pages to be copied again if we were previously cloned
     TRY(ensure_or_reset_cow_map());
 
+    // Make our pages read-only before releasing the lock. Otherwise, one thread could already copy a page in handle_cow_fault()
+    // while others still write to the original, and those writes would be lost.
+    for_each_region_locked([](Region& region) {
+        if (region.is_writable())
+            region.remap_with_locked_vmobject();
+    });
+
     m_shared_committed_cow_pages = move(new_shared_committed_cow_pages);
 
     if (m_unused_committed_pages.has_value() && !m_unused_committed_pages->is_empty()) {

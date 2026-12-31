@@ -145,7 +145,8 @@ ErrorOr<NonnullOwnPtr<Region>> Region::try_clone(ClonedVMObjects& cloned_vmobjec
     }
 
     // Set up a COW region. The parent (this) region becomes COW as well!
-    if (is_writable())
+    // NOTE: AnonymousVMObject::try_clone() already remaps its regions.
+    if (is_writable() && !vmobject().is_anonymous())
         remap();
 
     OwnPtr<KString> clone_region_name;
