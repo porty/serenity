@@ -619,7 +619,7 @@ void Thread::update_time_scheduled(u64 current_scheduler_time, bool is_kernel, b
             delta = m_last_time_scheduled.value() - current_scheduler_time; // the unlikely event that the clock wrapped
         if (delta != 0) {
             // Add it to the global total *before* updating the thread's value!
-            Scheduler::add_time_scheduled(delta, is_kernel);
+            Processor::current().add_time_scheduled(delta, is_kernel);
 
             auto& total_time = is_kernel ? m_total_time_scheduled_kernel : m_total_time_scheduled_user;
             total_time.fetch_add(delta, AK::memory_order_relaxed);

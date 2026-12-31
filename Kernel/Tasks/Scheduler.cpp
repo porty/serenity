@@ -49,7 +49,6 @@ struct ThreadReadyQueues {
 
 static Singleton<RecursiveSpinlockProtected<ThreadReadyQueues, LockRank::None>> g_ready_queues;
 
-static RecursiveSpinlockProtected<TotalTimeScheduled, LockRank::None> g_total_time_scheduled {};
 
 static void dump_thread_list(bool = false);
 
@@ -430,15 +429,6 @@ UNMAP_AFTER_INIT Thread* Scheduler::create_ap_idle_thread(u32 cpu)
     return idle_thread;
 }
 
-void Scheduler::add_time_scheduled(u64 time_to_add, bool is_kernel)
-{
-    g_total_time_scheduled.with([&](auto& total_time_scheduled) {
-        total_time_scheduled.total += time_to_add;
-        if (is_kernel)
-            total_time_scheduled.total_kernel += time_to_add;
-    });
-}
-
 void Scheduler::timer_tick()
 {
     VERIFY_INTERRUPTS_DISABLED();
@@ -554,7 +544,13 @@ bool Scheduler::is_initialized()
 
 TotalTimeScheduled Scheduler::get_total_time_scheduled()
 {
-    return g_total_time_scheduled.with([&](auto& total_time_scheduled) { return total_time_scheduled; });
+    TotalTimeScheduled total_time_scheduled;
+    Processor::for_each([&](Processor& processor) {
+        // The kernel time has to be read first, see Processor::add_time_scheduled().
+        total_time_scheduled.total_kernel += processor.time_scheduled_in_kernel();
+        total_time_scheduled.total += processor.time_scheduled();
+    });
+    return total_time_scheduled;
 }
 
 void dump_thread_list(bool with_stack_traces)

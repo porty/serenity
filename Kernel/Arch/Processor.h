@@ -146,6 +146,11 @@ public:
     void idle_begin() const;
     void idle_end() const;
     u64 time_spent_idle() const;
+
+    ALWAYS_INLINE void add_time_scheduled(u64 time, bool is_kernel);
+    u64 time_scheduled() const { return m_time_scheduled.load(AK::memory_order_relaxed); }
+    u64 time_scheduled_in_kernel() const { return m_time_scheduled_in_kernel.load(AK::memory_order_acquire); }
+
     ALWAYS_INLINE static Optional<u64> read_cycle_count();
 
     void check_invoke_scheduler();
@@ -202,6 +207,9 @@ private:
 
     SetOnce m_scheduler_initialized;
 
+    Atomic<u64> m_time_scheduled { 0 };
+    Atomic<u64> m_time_scheduled_in_kernel { 0 };
+
     DeferredCallPool m_deferred_call_pool {};
 };
 
@@ -242,6 +250,17 @@ ALWAYS_INLINE void ProcessorBase::leave_critical()
         restore_critical(critical - 1);
     else
         leave_outermost_critical();
+}
+
+ALWAYS_INLINE void ProcessorBase::add_time_scheduled(u64 time, bool is_kernel)
+{
+    // Only this processor writes its own counters, and nothing can interrupt it here.
+    VERIFY_INTERRUPTS_DISABLED();
+    VERIFY(&Processor::current() == this);
+    m_time_scheduled.store(m_time_scheduled.load(AK::memory_order_relaxed) + time, AK::memory_order_relaxed);
+    // Whoever sees this must also see the total, so that they never find more kernel time than total time.
+    if (is_kernel)
+        m_time_scheduled_in_kernel.store(m_time_scheduled_in_kernel.load(AK::memory_order_relaxed) + time, AK::memory_order_release);
 }
 
 struct ProcessorMessageEntry;
