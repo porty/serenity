@@ -75,8 +75,10 @@ ErrorOr<FlatPtr> Process::do_write(OpenFileDescription& description, UserOrKerne
             }
             auto unblock_flags = Thread::FileBlocker::BlockFlags::None;
             if (Thread::current()->block<Thread::WriteBlocker>({}, description, unblock_flags).was_interrupted()) {
-                if (total_nwritten == 0)
-                    return EINTR;
+                // Don't try again, since blocking keeps failing until the signal handler has run.
+                if (total_nwritten > 0)
+                    return total_nwritten;
+                return EINTR;
             }
             // TODO: handle exceptions in unblock_flags
         }

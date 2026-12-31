@@ -69,7 +69,12 @@ ErrorOr<FlatPtr> Process::preadv_impl(int fd, Userspace<const struct iovec*> iov
     int nread = 0;
     off_t current_offset = base_offset;
     for (auto& vec : vecs) {
-        TRY(check_blocked_read(description));
+        if (auto result = check_blocked_read(description); result.is_error()) {
+            // Don't lose the data that we already read, for example if a signal arrives while we wait for more.
+            if (nread > 0)
+                return nread;
+            return result.release_error();
+        }
         auto buffer = TRY(UserOrKernelBuffer::for_user_buffer((u8*)vec.iov_base, vec.iov_len));
         auto nread_here = base_offset >= 0
             ? TRY(description->read(buffer, current_offset, vec.iov_len))
