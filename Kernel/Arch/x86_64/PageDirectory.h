@@ -85,6 +85,8 @@ private:
 
 class PageTableEntry {
 public:
+    bool operator==(PageTableEntry const&) const = default;
+
     PhysicalPtr physical_page_base() const
     {
         return m_raw & PAGING_STRUCTURE_ENTRY_PADDR_MASK;

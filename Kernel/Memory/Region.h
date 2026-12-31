@@ -269,10 +269,23 @@ private:
     [[nodiscard]] PageFaultResponse handle_zero_fault(size_t page_index, PhysicalRAMPage& page_in_slot_at_time_of_fault);
     [[nodiscard]] PageFaultResponse handle_inode_write_fault(size_t page_index);
 
-    [[nodiscard]] bool map_individual_page_impl(size_t page_index, ShouldLockVMObject, bool readable, bool writeable);
-    [[nodiscard]] bool map_individual_page_impl(size_t page_index, RefPtr<PhysicalRAMPage>, ShouldLockVMObject, bool readable, bool writeable);
-    [[nodiscard]] bool map_individual_page_impl(size_t page_index, PhysicalAddress);
-    [[nodiscard]] bool map_individual_page_impl(size_t page_index, PhysicalAddress, bool readable, bool writeable, ShouldLockVMObject);
+    // The pages of this region that a TLB may have old entries for.
+    struct StalePages {
+        void add(size_t page_index)
+        {
+            first = min(first, page_index);
+            end = max(end, page_index + 1);
+        }
+
+        size_t first { NumericLimits<size_t>::max() };
+        size_t end { 0 };
+    };
+    void flush_stale_pages(StalePages const&);
+
+    [[nodiscard]] bool map_individual_page_impl(size_t page_index, ShouldLockVMObject, bool readable, bool writeable, StalePages&);
+    [[nodiscard]] bool map_individual_page_impl(size_t page_index, RefPtr<PhysicalRAMPage>, ShouldLockVMObject, bool readable, bool writeable, StalePages&);
+    [[nodiscard]] bool map_individual_page_impl(size_t page_index, PhysicalAddress, StalePages&);
+    [[nodiscard]] bool map_individual_page_impl(size_t page_index, PhysicalAddress, bool readable, bool writeable, ShouldLockVMObject, StalePages&);
 
     void flush_instruction_cache_if_needed(size_t page_index, PhysicalRAMPage&, ShouldLockVMObject);
 
