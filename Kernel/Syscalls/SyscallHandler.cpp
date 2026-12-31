@@ -11,7 +11,6 @@
 #include <Kernel/Library/Panic.h>
 #include <Kernel/Memory/MemoryManager.h>
 #include <Kernel/Sections.h>
-#include <Kernel/Security/Random.h>
 #include <Kernel/Tasks/PerformanceManager.h>
 #include <Kernel/Tasks/Process.h>
 #include <Kernel/Tasks/Scheduler.h>
@@ -151,7 +150,7 @@ NEVER_INLINE void syscall_handler(TrapFrame* trap)
 
     // Apply a random offset in the range 0-255 to the stack pointer,
     // to make kernel stacks a bit less deterministic.
-    auto* ptr = static_cast<char*>(__builtin_alloca(get_fast_random<u8>()));
+    auto* ptr = static_cast<char*>(__builtin_alloca(current_thread->next_kernel_stack_offset()));
     AK::taint_for_optimizer(ptr);
 
 #if ARCH(X86_64)

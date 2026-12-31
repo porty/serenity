@@ -22,6 +22,7 @@
 #include <Kernel/Memory/MemoryManager.h>
 #include <Kernel/Memory/ScopedAddressSpaceSwitcher.h>
 #include <Kernel/Sections.h>
+#include <Kernel/Security/Random.h>
 #include <Kernel/Tasks/PerformanceEventBuffer.h>
 #include <Kernel/Tasks/PowerStateSwitchTask.h>
 #include <Kernel/Tasks/Process.h>
@@ -1444,6 +1445,17 @@ void Thread::reset_fpu_state()
 bool Thread::should_be_stopped() const
 {
     return process().is_stopped();
+}
+
+u8 Thread::next_kernel_stack_offset()
+{
+    VERIFY(this == Thread::current());
+    // Getting random numbers takes longer than many system calls, so get enough for several of them.
+    if (m_kernel_stack_offsets_used == m_kernel_stack_offsets.size()) {
+        get_fast_random_bytes(m_kernel_stack_offsets.span());
+        m_kernel_stack_offsets_used = 0;
+    }
+    return exchange(m_kernel_stack_offsets[m_kernel_stack_offsets_used++], 0);
 }
 
 void Thread::track_lock_acquire(LockRank rank)

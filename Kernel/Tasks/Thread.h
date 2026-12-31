@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/Concepts.h>
 #include <AK/EnumBits.h>
 #include <AK/Error.h>
@@ -963,6 +964,9 @@ public:
     FPUState& fpu_state() { return m_fpu_state; }
 
     unsigned syscall_count() const { return m_syscall_count; }
+    // A random number that makes it harder to guess the addresses of things on the kernel stack.
+    u8 next_kernel_stack_offset();
+
     void did_syscall() { ++m_syscall_count; }
     unsigned inode_faults() const { return m_inode_faults; }
     void did_inode_fault() { ++m_inode_faults; }
@@ -1305,6 +1309,11 @@ private:
 
     bool m_dump_backtrace_on_finalization { false };
     bool m_should_die { false };
+
+    // These are only accessed by the thread itself.
+    // 32 is how many bytes the random number generator can provide without additional work.
+    Array<u8, 32> m_kernel_stack_offsets {};
+    u8 m_kernel_stack_offsets_used { 32 };
     bool m_initialized { false };
     bool m_is_idle_thread { false };
     bool m_is_crashing { false };
