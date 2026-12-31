@@ -129,6 +129,7 @@ NEVER_INLINE void syscall_handler(TrapFrame* trap)
     // returns contains the signal mask at that time, which would undo the change that sigprocmask() is about to make.
     // So signal handlers have to wait for the end of this syscall.
     current_thread->set_defer_signal_handlers(function == SC_sigprocmask);
+    current_thread->clear_signal_handler_was_set_up();
 
 #if ARCH(X86_64) || ARCH(AARCH64)
     // The syscall entry point leaves interrupts disabled, so there can't be a context switch before we get here.

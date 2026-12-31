@@ -125,6 +125,11 @@ Thread::BlockResult Thread::block_impl(BlockTimeout const& timeout, Blocker& blo
     if (has_unmasked_pending_signals() && can_be_interrupted)
         return BlockResult::InterruptedBySignal;
 
+    // Signals can be dispatched on any context switch, even in the middle of a syscall. Such a signal isn't pending anymore, but its
+    // handler only runs once we return to userspace. So we have to do that now instead of sleeping until something else wakes us up.
+    if (m_signal_handler_was_set_up && can_be_interrupted)
+        return BlockResult::InterruptedBySignal;
+
     // set_should_die() only wakes up threads that are blocked already. So if we were killed just before getting here, nobody would
     // wake us up anymore.
     if (m_should_die && can_be_interrupted)
@@ -1242,6 +1247,7 @@ DispatchSignalResult Thread::dispatch_signal(u8 signal, Optional<SignalFaultInfo
 
     dbgln_if(SIGNAL_DEBUG, "Thread in state '{}' has been primed with signal handler {:p} to deliver {}", state_string(), regs.ip(), signal);
 
+    m_signal_handler_was_set_up = true;
     return DispatchSignalResult::Continue;
 }
 

@@ -952,6 +952,7 @@ public:
     DispatchSignalResult dispatch_signal(u8 signal, Optional<SignalFaultInfo> info = {});
     void check_dispatch_pending_signal();
     void set_defer_signal_handlers(bool defer) { m_defer_signal_handlers = defer; }
+    void clear_signal_handler_was_set_up() { m_signal_handler_was_set_up = false; }
     [[nodiscard]] bool has_unmasked_pending_signals() const { return m_have_any_unmasked_pending_signals.load(AK::memory_order_consume); }
     [[nodiscard]] bool should_ignore_signal(u8 signal) const;
     [[nodiscard]] bool has_signal_handler(u8 signal) const;
@@ -1262,6 +1263,7 @@ private:
     u8 m_currently_handled_signal { 0 };
     u32 m_signal_mask { 0 };
     bool m_defer_signal_handlers { false };
+    bool m_signal_handler_was_set_up { false }; // Since the start of the current syscall. Only accessed by the thread itself.
     Optional<Memory::VirtualRange> m_alternative_signal_stack;
     SignalBlockerSet m_signal_blocker_set;
     FlatPtr m_kernel_stack_base { 0 };
