@@ -54,8 +54,9 @@ public:
 
     [[nodiscard]] bool is_exclusively_locked_by_current_thread() const
     {
-        // Nobody else can make us the holder or take that away from us while we are running. So this doesn't need m_lock.
-        if (AK::atomic_load(&m_holder, AK::memory_order_relaxed) != bit_cast<uintptr_t>(Thread::current()))
+        // This doesn't need m_lock: Only we can release an exclusive lock that we hold. If we don't hold it, someone else can only make
+        // us the holder while we are waiting for it in lock() or restore_exclusive_lock(), and those don't return without m_lock.
+        if (m_holder != bit_cast<uintptr_t>(Thread::current()))
             return false;
         VERIFY(m_mode == Mode::Exclusive); // This method should only be used on exclusively-held locks
         return true;
@@ -101,7 +102,8 @@ private:
     // When locked in shared mode, this is stored on best effort basis: 0 does *not* mean
     // the lock is unlocked, it just means we don't know which threads hold it.
     // When locked exclusively, this is always the one thread that holds the lock.
-    uintptr_t m_holder { 0 };
+    // Changes need m_lock.
+    Atomic<uintptr_t, AK::MemoryOrder::memory_order_relaxed> m_holder { 0 };
     size_t m_shared_holders { 0 };
 
     struct BlockedThreadLists {
