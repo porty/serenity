@@ -546,9 +546,11 @@ TotalTimeScheduled Scheduler::get_total_time_scheduled()
 {
     TotalTimeScheduled total_time_scheduled;
     Processor::for_each([&](Processor& processor) {
-        // The kernel time has to be read first, see Processor::add_time_scheduled().
-        total_time_scheduled.total_kernel += processor.time_scheduled_in_kernel();
-        total_time_scheduled.total += processor.time_scheduled();
+        // The other processors keep counting, so read every counter only once. Otherwise the user time, which is the difference
+        // between these two, could go backwards.
+        auto kernel_time = processor.time_scheduled_in_kernel();
+        total_time_scheduled.total_kernel += kernel_time;
+        total_time_scheduled.total += kernel_time + processor.time_scheduled_in_user();
     });
     return total_time_scheduled;
 }
