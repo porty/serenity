@@ -7,6 +7,7 @@
 #include <AK/ByteBuffer.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <AK/ScopeGuard.h>
 #include <LibCore/File.h>
 #include <LibTest/TestCase.h>
 #include <fcntl.h>
@@ -596,23 +597,23 @@ TEST_CASE(lost_window_update)
     close(raw);
 }
 
-static bool set_drop_loopback_packets(bool value)
+static void set_drop_loopback_packets(bool value)
 {
     int fd = open("/sys/kernel/conf/drop_loopback_packets", O_WRONLY);
-    if (fd < 0)
-        return false;
-    bool success = write(fd, value ? "1" : "0", 1) == 1;
+    EXPECT(fd >= 0);
+    EXPECT_EQ(write(fd, value ? "1" : "0", 1), 1);
     close(fd);
-    return success;
 }
 
 TEST_CASE(lost_end_of_stream)
 {
-    if (!set_drop_loopback_packets(false)) {
+    if (geteuid() != 0) {
         warnln("Skipping this test, since only root can make the kernel drop packets");
         return;
     }
 
+    // Nobody could use the loopback adapter anymore if we left this on.
+    ScopeGuard stop_dropping_packets = [] { set_drop_loopback_packets(false); };
     for (bool other_direction_is_closed : { false, true }) {
         for (bool lose_data : { false, true }) {
             auto [client, server] = connect_over_loopback();
@@ -626,13 +627,13 @@ TEST_CASE(lost_end_of_stream)
             usleep(20'000);
 
             auto dropped_before = dropped_loopback_packets();
-            EXPECT(set_drop_loopback_packets(true));
+            set_drop_loopback_packets(true);
             if (lose_data)
                 EXPECT_EQ(write(client, "end", 3), 3);
             EXPECT_EQ(close(client), 0);
             usleep(20'000);
-            EXPECT(set_drop_loopback_packets(false));
-            EXPECT(dropped_loopback_packets() > dropped_before);
+            set_drop_loopback_packets(false);
+            EXPECT(dropped_loopback_packets() >= dropped_before + (lose_data ? 2 : 1));
 
             size_t received = 0;
             ssize_t nread = -1;

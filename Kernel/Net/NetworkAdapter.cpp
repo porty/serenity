@@ -105,7 +105,6 @@ void NetworkAdapter::fill_in_ipv6_header(PacketWithTimestamp& packet, IPv6Addres
 
 void NetworkAdapter::did_drop_packet()
 {
-    InterruptDisabler disabler;
     m_packets_dropped++;
 }
 

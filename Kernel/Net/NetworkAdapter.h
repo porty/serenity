@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
 #include <AK/ByteBuffer.h>
 #include <AK/Function.h>
@@ -158,7 +159,7 @@ private:
     u32 m_packets_out { 0 };
     u32 m_bytes_out { 0 };
     u32 m_mtu { 1500 };
-    u32 m_packets_dropped { 0 };
+    Atomic<u32, AK::MemoryOrder::memory_order_relaxed> m_packets_dropped { 0 };
 };
 
 }
