@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
 #include <LibCore/System.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
@@ -458,4 +459,128 @@ TEST_CASE(replace_mapping_during_page_fault)
 
     done.store(true, AK::memory_order_release);
     MUST(faulting_thread->join());
+}
+
+static void test_replaced_pages_are_visible_to_other_threads(size_t region_page_count, size_t first_used_page, size_t used_page_step, bool use_mprotect)
+{
+    static constexpr u32 ITERATIONS = 500;
+
+    size_t const size = region_page_count * PAGE_SIZE;
+    auto* mem = reinterpret_cast<u32 volatile*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    VERIFY(mem != MAP_FAILED);
+    ScopeGuard guard = [mem, size] { munmap(const_cast<u32*>(mem), size); };
+
+    auto for_each_used_page = [&](auto callback) {
+        for (size_t i = first_used_page; i < region_page_count; i += used_page_step)
+            callback(mem[i * PAGE_SIZE / sizeof(u32)]);
+    };
+
+    // The reader keeps the pages in the TLB of its processor. It has to see the new pages as soon as the system call returns.
+    Atomic<u32> generation { 0 };
+    Atomic<u32> generation_seen { 0 };
+    Atomic<size_t> stale_reads { 0 };
+    auto reader = Threading::Thread::construct([&] {
+        for (u32 seen = 0; seen < ITERATIONS;) {
+            u32 current = generation.load(AK::memory_order_acquire);
+            if (current == seen)
+                continue;
+            for_each_used_page([&](u32 volatile& value) {
+                if (value != current)
+                    stale_reads++;
+            });
+            seen = current;
+            generation_seen.store(seen, AK::memory_order_release);
+        }
+        return 0;
+    });
+    reader->start();
+
+    for (u32 i = 1; i <= ITERATIONS; i++) {
+        if (use_mprotect) {
+            VERIFY(mprotect(const_cast<u32*>(mem), size, PROT_NONE) == 0);
+            VERIFY(mprotect(const_cast<u32*>(mem), size, PROT_READ | PROT_WRITE) == 0);
+        } else {
+            VERIFY(mmap(const_cast<u32*>(mem), size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) == mem);
+            // Reading maps the shared zero page, which writing has to replace in all TLBs.
+            if (i % 2 == 0)
+                for_each_used_page([&](u32 volatile& value) { EXPECT_EQ(value, 0u); });
+        }
+        for_each_used_page([&](u32 volatile& value) { value = i; });
+        generation.store(i, AK::memory_order_release);
+        while (generation_seen.load(AK::memory_order_acquire) != i) { }
+    }
+    MUST(reader->join());
+    EXPECT_EQ(stale_reads.load(), 0u);
+}
+
+TEST_CASE(replaced_pages_are_visible_to_other_threads)
+{
+    // Few pages are flushed one by one.
+    test_replaced_pages_are_visible_to_other_threads(8, 0, 1, false);
+    // For a lot of pages, the whole TLB is flushed.
+    test_replaced_pages_are_visible_to_other_threads(256, 0, 1, false);
+    // Only a few pages far away from each other are used, in different page tables.
+    test_replaced_pages_are_visible_to_other_threads(4096, 700, 1100, false);
+    test_replaced_pages_are_visible_to_other_threads(4096, 4095, 1, false);
+    test_replaced_pages_are_visible_to_other_threads(256, 0, 1, true);
+}
+
+TEST_CASE(first_write_is_visible_to_other_threads)
+{
+    // The reader maps the shared zero page. It must not keep using that once another thread writes to the page.
+    static constexpr size_t PAGES = 4096;
+    auto* mem = reinterpret_cast<u32 volatile*>(mmap(nullptr, PAGES * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    VERIFY(mem != MAP_FAILED);
+    ScopeGuard guard = [mem] { munmap(const_cast<u32*>(mem), PAGES * PAGE_SIZE); };
+
+    Atomic<size_t> pages_read { 0 };
+    Atomic<size_t> pages_written { 0 };
+    Atomic<size_t> wrong_reads { 0 };
+    auto reader = Threading::Thread::construct([&] {
+        for (size_t i = 0; i < PAGES; i++) {
+            auto& value = mem[i * PAGE_SIZE / sizeof(u32)];
+            if (value != 0)
+                wrong_reads++;
+            pages_read.store(i + 1, AK::memory_order_release);
+            while (pages_written.load(AK::memory_order_acquire) <= i) { }
+            if (value != 1)
+                wrong_reads++;
+        }
+        return 0;
+    });
+    reader->start();
+    for (size_t i = 0; i < PAGES; i++) {
+        while (pages_read.load(AK::memory_order_acquire) <= i) { }
+        mem[i * PAGE_SIZE / sizeof(u32)] = 1;
+        pages_written.store(i + 1, AK::memory_order_release);
+    }
+    MUST(reader->join());
+    EXPECT_EQ(wrong_reads.load(), 0u);
+}
+
+TEST_CASE(system_calls_can_read_unused_memory)
+{
+    // The kernel is the first one to read these pages.
+    static constexpr size_t SIZE = 64 * PAGE_SIZE;
+    auto* mem = reinterpret_cast<u8*>(mmap(nullptr, SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    VERIFY(mem != MAP_FAILED);
+    ScopeGuard guard = [mem] { munmap(mem, SIZE); };
+
+    int fd = open("/tmp/unused-memory-test", O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+    VERIFY(fd != -1);
+    unlink("/tmp/unused-memory-test");
+    EXPECT_EQ(write(fd, mem, SIZE), static_cast<ssize_t>(SIZE));
+    auto buffer = MUST(ByteBuffer::create_uninitialized(SIZE));
+    EXPECT_EQ(pread(fd, buffer.data(), SIZE, 0), static_cast<ssize_t>(SIZE));
+    EXPECT_EQ(memcmp(buffer.data(), mem, SIZE), 0);
+    EXPECT_EQ(buffer[0], 0u);
+    close(fd);
+
+    // Comparing the value of a futex also happens in the kernel.
+    auto* word = reinterpret_cast<u32*>(mmap(nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    VERIFY(word != MAP_FAILED);
+    errno = 0;
+    EXPECT_EQ(futex_wait(word, 1, nullptr, CLOCK_MONOTONIC, false), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    munmap(word, PAGE_SIZE);
 }
