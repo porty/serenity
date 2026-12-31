@@ -789,6 +789,14 @@ Processor& ProcessorBase::by_id(u32 id)
 
 void ProcessorBase::flush_tlb_local(VirtualAddress vaddr, size_t page_count)
 {
+    // Flushing lots of pages one by one takes longer than loading the rest of the TLB again.
+    // NOTE: This doesn't flush global pages. Only the kmalloc heap uses those, and its pages are never unmapped or changed.
+    constexpr size_t max_pages_to_flush_individually = 32;
+    if (page_count > max_pages_to_flush_individually) {
+        flush_entire_tlb_local();
+        return;
+    }
+
     auto ptr = vaddr.as_ptr();
     while (page_count > 0) {
         asm volatile("invlpg %0"
