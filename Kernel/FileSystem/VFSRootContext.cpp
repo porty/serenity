@@ -265,7 +265,9 @@ ErrorOr<void> VFSRootContext::do_on_mount_for_host_custody(ValidateImmutableFlag
             VERIFY_NOT_REACHED();
         } else {
             for (auto& mount : details.mounts) {
-                if (mount.host_custody() && VirtualFileSystem::check_matching_absolute_path_hierarchy(*mount.host_custody(), current_custody)) {
+                // This runs for every component of every path, so don't change the reference count of every custody.
+                auto const* host_custody = mount.m_host_custody.ptr();
+                if (host_custody && VirtualFileSystem::check_matching_absolute_path_hierarchy(*host_custody, current_custody)) {
                     if (validate_immutable_flag == ValidateImmutableFlag::Yes)
                         TRY(VFSRootContext::validate_mount_not_immutable_while_being_used(details, mount));
 
