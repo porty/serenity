@@ -10,6 +10,10 @@
 #include <LibCore/File.h>
 #include <LibCore/System.h>
 #include <LibTest/TestCase.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 TEST_SETUP
 {
@@ -93,4 +97,92 @@ TEST_CASE(child_updates_time)
     EXPECT(Duration::from_timespec(after_open.st_mtim) < Duration::from_timespec(after_unlink.st_mtim));
     EXPECT(Duration::from_timespec(after_open.st_ctim) < Duration::from_timespec(after_unlink.st_ctim));
     EXPECT_EQ(Duration::from_timespec(after_unlink.st_mtim), Duration::from_timespec(after_unlink.st_ctim));
+}
+
+TEST_CASE(contents_match_simple_model)
+{
+    char path[] = "/tmp/test_contents.XXXXXX";
+    int fd = mkstemp(path);
+    VERIFY(fd >= 0);
+    TRY_OR_FAIL(Core::System::unlink({ path, strlen(path) }));
+
+    // The model is a buffer that is always zero behind the end of the file.
+    static constexpr size_t maximum_size = 40'000;
+    Vector<u8> model;
+    model.resize(maximum_size);
+    Vector<u8> buffer;
+    buffer.resize(maximum_size);
+    size_t size = 0;
+
+    u32 state = 1;
+    auto random = [&](size_t limit) {
+        state = state * 1103515245 + 12345;
+        return (state >> 8) % limit;
+    };
+
+    for (size_t i = 0; i < 3000; ++i) {
+        auto offset = random(maximum_size);
+        // Use small and large sizes, and often start or end at the border of a block.
+        auto length = 1 + random(random(2) ? 20 : maximum_size - offset);
+        if (random(3) == 0)
+            offset &= ~4095u;
+        length = min(length, maximum_size - offset);
+
+        switch (random(4)) {
+        case 0:
+            for (size_t j = 0; j < length; ++j)
+                buffer[j] = 1 + random(255);
+            EXPECT_EQ(pwrite(fd, buffer.data(), length, offset), static_cast<ssize_t>(length));
+            memcpy(model.data() + offset, buffer.data(), length);
+            size = max(size, offset + length);
+            break;
+        case 1:
+            // This leaves holes if it makes the file larger. Don't do it as often, so that the file isn't empty most of the time.
+            if (random(4) != 0)
+                break;
+            EXPECT_EQ(ftruncate(fd, offset), 0);
+            if (offset < size)
+                memset(model.data() + offset, 0, size - offset);
+            size = offset;
+            break;
+        default: {
+            auto expected = offset < size ? min(length, size - offset) : 0;
+            memset(buffer.data(), 0xaa, length);
+            EXPECT_EQ(pread(fd, buffer.data(), length, offset), static_cast<ssize_t>(expected));
+            EXPECT_EQ(memcmp(buffer.data(), model.data() + offset, expected), 0);
+            break;
+        }
+        }
+    }
+
+    struct stat st;
+    EXPECT_EQ(fstat(fd, &st), 0);
+    EXPECT_EQ(static_cast<size_t>(st.st_size), size);
+    close(fd);
+}
+
+TEST_CASE(write_from_partially_unmapped_buffer)
+{
+    char path[] = "/tmp/test_fault.XXXXXX";
+    int fd = mkstemp(path);
+    VERIFY(fd >= 0);
+    TRY_OR_FAIL(Core::System::unlink({ path, strlen(path) }));
+
+    auto* memory = static_cast<u8*>(mmap(nullptr, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    VERIFY(memory != MAP_FAILED);
+    memset(memory, 'a', 2 * PAGE_SIZE);
+    EXPECT_EQ(write(fd, memory, 2 * PAGE_SIZE), 2 * PAGE_SIZE);
+
+    memset(memory, 'b', PAGE_SIZE);
+    EXPECT_EQ(munmap(memory + PAGE_SIZE, PAGE_SIZE), 0);
+    EXPECT_EQ(pwrite(fd, memory, 2 * PAGE_SIZE, 0), -1);
+    EXPECT_EQ(errno, EFAULT);
+    EXPECT_EQ(pread(fd, memory, 2 * PAGE_SIZE, 0), -1);
+    EXPECT_EQ(errno, EFAULT);
+
+    EXPECT_EQ(pread(fd, memory, PAGE_SIZE, PAGE_SIZE), PAGE_SIZE);
+    for (size_t i = 0; i < PAGE_SIZE; ++i)
+        EXPECT_EQ(memory[i], 'a');
+    munmap(memory, PAGE_SIZE);
+    close(fd);
 }
