@@ -153,7 +153,13 @@ public:
 
     ALWAYS_INLINE static Optional<u64> read_cycle_count();
 
-    void check_invoke_scheduler();
+    ALWAYS_INLINE void check_invoke_scheduler()
+    {
+        VERIFY(!m_in_irq);
+        VERIFY(!m_in_critical);
+        if (m_invoke_scheduler_async)
+            invoke_requested_scheduler();
+    }
     void invoke_scheduler_async() { m_invoke_scheduler_async = true; }
     ALWAYS_INLINE static bool current_in_scheduler();
     ALWAYS_INLINE static void set_current_in_scheduler(bool value);
@@ -193,6 +199,8 @@ private:
     void* m_processor_specific_data[static_cast<size_t>(ProcessorSpecificDataID::__Count)];
     Thread* m_idle_thread;
     Thread* m_current_thread;
+
+    void invoke_requested_scheduler();
 
     u32 m_cpu { 0 };
 

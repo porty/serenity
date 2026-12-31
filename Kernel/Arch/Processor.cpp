@@ -19,13 +19,11 @@ namespace Kernel {
 READONLY_AFTER_INIT FPUState s_clean_fpu_state;
 READONLY_AFTER_INIT Atomic<u32> g_total_processors;
 
-void ProcessorBase::check_invoke_scheduler()
+void ProcessorBase::invoke_requested_scheduler()
 {
     VERIFY_INTERRUPTS_DISABLED();
-    VERIFY(!m_in_irq);
-    VERIFY(!m_in_critical);
     VERIFY(&Processor::current() == this);
-    if (m_invoke_scheduler_async && m_scheduler_initialized.was_set()) {
+    if (m_scheduler_initialized.was_set()) {
         m_invoke_scheduler_async = false;
         Scheduler::invoke_async();
     }
