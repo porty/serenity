@@ -862,7 +862,8 @@ UNMAP_AFTER_INIT void MemoryManager::initialize_physical_pages(GlobalData& globa
         auto pt_paddr = page_tables_base.offset(pt_index * PAGE_SIZE);
         auto* pt = reinterpret_cast<PageTableEntry*>(quickmap_page(pt_paddr));
         __builtin_memset(pt, 0, PAGE_SIZE);
-        for (size_t pte_index = 0; pte_index < PAGE_SIZE / sizeof(PageTableEntry); pte_index++) {
+        // NOTE: The last page table can also be used by other regions, so leave the rest of it empty. They must not inherit global pages.
+        for (size_t pte_index = 0; pte_index < PAGE_SIZE / sizeof(PageTableEntry) && virtual_page_array_current_page < range.end().get(); pte_index++) {
             auto& pte = pt[pte_index];
             pte.set_physical_page_base(physical_page_array_current_page);
             pte.set_user_allowed(false);
